@@ -271,25 +271,26 @@ describe("v0.16 fix: verdict and conflict pop-ups carry no kind heading", () => 
     vi.useFakeTimers();
     const { hud, presentation } = await listening();
     const pop = () => { expect(hud.frame.body).not.toMatch(LABELS); return shownLines(hud.frame.body); };
+    // v0.17 pacing: a pop-up stays 5 s, then a 4 s quiet gap; at most 6 start within a minute (the longer last wait).
     presentation.applyFactCheck({ id: "f1", claim: "The cap is $25,000", status: "contradicted", summary: "Finance approved $40,000.", sources: [], checkedAt: at } as never);
     expect(pop()).toEqual(["Correction: Finance approved $40,000."]);
-    await vi.advanceTimersByTimeAsync(6000);
+    await vi.advanceTimersByTimeAsync(9100);
     presentation.applyFactCheck({ id: "f2", claim: "The cap is $30,000", status: "contradicted", summary: "", sources: [], checkedAt: at } as never);
     expect(pop()).toEqual(["Not true: The cap is $30,000"]);
-    await vi.advanceTimersByTimeAsync(6000);
+    await vi.advanceTimersByTimeAsync(9100);
     presentation.applyVerification({ id: "v1", target: "Orin lead time is 12 weeks", status: "supported", summary: "Distributors list 12 to 16 weeks.", sources: [], checkedAt: at, requestedBy: "auto" });
     expect(pop()).toEqual(["True: Orin lead time is 12 weeks", "Distributors list 12 to 16 weeks."]);
-    await vi.advanceTimersByTimeAsync(6000);
+    await vi.advanceTimersByTimeAsync(9100);
     presentation.applyFactCheck({ id: "f3", claim: "The rate was cut this week", status: "uncertain", summary: "No source found.", recency: "news",
       sources: [{ url: "https://news.example.org/a", title: "A", publishedAt: "2026-11-17" }], checkedAt: at } as never);
     expect(pop()).toEqual(["Unsure: The rate was cut this week", "No source found.", "Src: news.example.org · 2026-11-17"]);
-    await vi.advanceTimersByTimeAsync(6000);
+    await vi.advanceTimersByTimeAsync(9100);
     presentation.applyVerification({ id: "v2", target: "The fab is in Arizona", status: "unavailable", summary: "", sources: [], checkedAt: at, requestedBy: "auto" });
     expect(pop()).toEqual(["Not checked: The fab is in Arizona"]);
-    await vi.advanceTimersByTimeAsync(6000);
+    await vi.advanceTimersByTimeAsync(9100);
     presentation.applyConflict({ id: "x1", earlier: "Budget is $25,000", later: "Budget is $40,000", explanation: "The budget changed.", createdAt: at } as never);
     expect(pop()).toEqual(["The budget changed.", "Was “Budget is $25,000”, now “Budget is $40,000”."]);
-    await vi.advanceTimersByTimeAsync(6000);
+    await vi.advanceTimersByTimeAsync(15_000);
     presentation.applyConflict({ id: "x2", earlier: "Ship date is May", later: "Ship date is July", explanation: "", createdAt: at } as never);
     expect(pop()).toEqual(["Ship date is July", "Was “Ship date is May”."]);
     hud.dispose();

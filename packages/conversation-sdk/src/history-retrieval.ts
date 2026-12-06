@@ -43,8 +43,8 @@ export function terms(value: string): string[] { return [...new Set(tokenList(va
  * non-CJK tokens of >= 4 characters, one being a prefix of the other with at most 4 more characters = 0.7.
  */
 const PREFIX_MIN = 4, PREFIX_EXTRA = 4, PREFIX_WEIGHT = 0.7;
-/** Relative evidence weight. Transcript (what was said) outranks generated records. */
-const KIND_WEIGHT: Readonly<Record<HistoryEntry["kind"], number>> = { transcript: 1, answer: 0.6, "fact-check": 0.5, question: 0 };
+/** Relative evidence weight. Transcript (what was said) outranks generated records. Live cues (v0.17) are shown in History but, like questions, are never quoted back to a model as evidence. */
+const KIND_WEIGHT: Readonly<Record<HistoryEntry["kind"], number>> = { transcript: 1, answer: 0.6, "fact-check": 0.5, question: 0, cue: 0 };
 const BM25_K1 = 1.2, BM25_B = 0.75, PASSAGE_WIDTH = 600;
 /** A query looks at the clock once per this many tokens walked (plus a few per entry): well under a millisecond of work. */
 const SLICE_CHECK_WORK = 4096, SLICE_CHECK_DOC = 8;

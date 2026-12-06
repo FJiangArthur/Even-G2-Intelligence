@@ -306,14 +306,14 @@ describe("v0.16 pop-up content", () => {
     // A concept: "Term — explanation".
     presentation.applyConcept({ id: "c1", term: "NVMe", explanation: "PCIe storage protocol for SSDs.", createdAt: at, origin: "copilot" });
     check("NVMe — PCIe storage protocol for SSDs.");
-    await vi.advanceTimersByTimeAsync(6000);
+    await vi.advanceTimersByTimeAsync(9100);
     // Verdicts: one verdict word and the claim, no kind heading.
     presentation.applyVerification({ id: "v1", target: "Orin lead time is 12 weeks", status: "supported", summary: "Distributors list 12 to 16 weeks.", sources: [], checkedAt: at, requestedBy: "auto" });
     check("True: Orin lead time is 12 weeks Distributors list 12 to 16 weeks.");
-    await vi.advanceTimersByTimeAsync(6000);
+    await vi.advanceTimersByTimeAsync(9100);
     presentation.applyFactCheck({ id: "f1", claim: "The cap is $25,000", status: "uncertain", summary: "No source found.", sources: [], checkedAt: at } as never);
     check("Unsure: The cap is $25,000 No source found.");
-    await vi.advanceTimersByTimeAsync(6000);
+    await vi.advanceTimersByTimeAsync(9100);
     // A contradicted fact check arrives as an answer and stays "Correction: …".
     presentation.applyFactCheck({ id: "f2", claim: "The cap is $25,000", status: "contradicted", summary: "Finance approved $40,000.", sources: [{ url: "https://example.com/budget", title: "Budget memo" }], checkedAt: at } as never, true);
     check("Correction: Finance approved $40,000.");
@@ -322,10 +322,10 @@ describe("v0.16 pop-up content", () => {
     // A finished lookup, a conflict, a to-do.
     presentation.applyAsk({ id: "k1", kind: "lookup", topic: "Jetson lead time?", trigger: "lead time", status: "done", answer: "12 to 16 weeks.", createdAt: at });
     check("Jetson lead time? 12 to 16 weeks.");
-    await vi.advanceTimersByTimeAsync(6000);
+    await vi.advanceTimersByTimeAsync(9100);
     presentation.applyConflict({ id: "x1", earlier: "Budget is $25,000", later: "Budget is $40,000", explanation: "The budget changed.", createdAt: at } as never);
     check("The budget changed. Was “Budget is $25,000”, now “Budget is $40,000”.");
-    await vi.advanceTimersByTimeAsync(6000);
+    await vi.advanceTimersByTimeAsync(9100);
     // A suggestion of any kind: the bare sentence.
     presentation.setSuggestions([suggestion("s1", "What lead time are you seeing for the Jetson boards?")]);
     check("What lead time are you seeing for the Jetson boards?");
@@ -363,7 +363,7 @@ describe("v0.16 pop-up content", () => {
     presentation.applyConcept({ id: "c1", term: "NVMe", explanation: "PCIe storage protocol for SSDs.", createdAt: at, origin: "copilot" });
     expect(rows(hud.frame.body).length).toBeLessThan(AMBIENT_LINES); // one page: no marker line
     expect(hud.frame.body).not.toMatch(/\d\/\d/u);
-    await vi.advanceTimersByTimeAsync(6000);
+    await vi.advanceTimersByTimeAsync(9100);
     presentation.applyConcept({ id: "c2", term: "Jetson", explanation: LONG.repeat(12), createdAt: at, origin: "copilot" });
     let all = rows(hud.frame.body);
     expect(all).toHaveLength(AMBIENT_LINES);

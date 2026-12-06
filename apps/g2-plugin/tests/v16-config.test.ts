@@ -37,7 +37,7 @@ describe("speech language setting (v0.16)", () => {
     expect(pinnedSpeechLanguage({ locale: "ko-KR" })).toBe("ko-KR");
   });
   it("auto survives a save and load", async () => {
-    const store = { getLocalStorage: vi.fn(async () => JSON.stringify({ ...DEFAULT_CONFIG, locale: "Auto" })), setLocalStorage: vi.fn(async () => true) };
+    const store = { getLocalStorage: vi.fn(async () => JSON.stringify({ ...DEFAULT_CONFIG, speechLanguages: undefined, locale: "Auto" })), setLocalStorage: vi.fn(async () => true) };
     await expect(loadPersistedConfig(store)).resolves.toMatchObject({ locale: "auto" });
   });
   it("the stored value leaves realtime recognition unpinned; a language pins it", () => {

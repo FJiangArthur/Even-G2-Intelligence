@@ -16,7 +16,9 @@ export { ContextInsightAnalyzer, type ContextInsight, type ContextInsightOptions
 export * from "./copilot-types.js";
 export * from "./model-catalog.js";
 export * from "./copilot.js";
+export * from "./cues.js";
 export * from "./realtime-transcription.js";
+export * from "./speech-languages.js";
 export { TRANSCRIPTION_MODELS, listAccessibleModels, testOpenAIKey, type KeyTestResult, type KeyTestStatus, stripCitationMarkers, usesResponsesApi, answerOutputTokens, type AnswerRequestOptions, type TranscribeOptions } from "./direct-providers.js";
 export * from "./speaker-attribution.js";
 export * from "./captions.js";
@@ -30,3 +32,5 @@ export { chatComplete, chatAnswerStream, chatRequestBody, cleanPublishedAt, deep
 export * from "./pdf-knowledge.js";
 export * from "./todo-list.js";
 export * from "./session-notebook.js";
+export * from "./audio-tap.js";
+export * from "./soniox-live.js";

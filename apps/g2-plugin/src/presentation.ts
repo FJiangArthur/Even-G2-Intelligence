@@ -2,7 +2,7 @@ import type {
   GatewayEvent, FactCheckResult, RetrievedMemory, ContextInsight,
   AnswerMeta, CopilotAsk, CopilotConcept, CopilotConflict, CopilotSuggestion, CopilotSummary,
   CopilotPerson, UsageKind, UsageRecord, VerificationResult,
-  CopilotClaim, HudMirror, SessionNote, TodoItem,
+  CopilotClaim, CopilotCue, HudMirror, SessionNote, TodoItem,
 } from "@helix/conversation-sdk";
 import type { GlassesConversationState, NoteDeliveryState } from "./glasses-renderer";
 
@@ -163,7 +163,7 @@ export interface PresentationPeek {
   readonly seq: number;
   readonly id: string;
   readonly tab: CompanionTab;
-  readonly kind: "concept" | "conflict" | "ask" | "verification" | "suggestion";
+  readonly kind: "concept" | "conflict" | "ask" | "verification" | "suggestion" | "cue";
   readonly title: string;
   readonly text: string;
 }
@@ -211,11 +211,19 @@ export interface PresentationSnapshot {
    * renderer has nothing new to draw for it. Absent on every other emit and on snapshot().
    */
   readonly reason?: "hud";
+  /** v0.17 live cues of the session (oldest first, bounded to 100, unique by id). Optional so older snapshot literals stay valid. */
+  readonly cues?: readonly CopilotCue[];
+  /** Setup → Live cues is on: cues take the glasses pop-ups from concepts and lookups. */
+  readonly cuesEnabled?: boolean;
 }
 
 /** Question ids whose saved-knowledge sources are kept for the answer cards. */
 export const MEMORY_SOURCE_LIMIT = 50;
-const LIMITS = { concepts: 100, conflicts: 50, asks: 50, verifications: 50, factChecks: 50, answerMeta: 100, people: 100 } as const;
+const LIMITS = { concepts: 100, conflicts: 50, asks: 50, verifications: 50, factChecks: 50, answerMeta: 100, people: 100, cues: 100 } as const;
+/** Cue sources are shown as links on the phone: http(s) only, no credentials, no control characters. */
+function safeSource(source: { readonly url: string }): boolean {
+  try { const url = new URL(source.url); return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password && !/[\u0000-\u0020\u007f]/u.test(source.url); } catch { return false; }
+}
 const emptyBucket = (): UsageBucket => ({ costUsd: 0, unknownCostCount: 0, inputTokens: 0, outputTokens: 0, requests: 0 });
 const emptyUnseen = (): Record<CompanionTab, number> => ({ answers: 0, concepts: 0, summary: 0, qa: 0, checks: 0, people: 0, history: 0, knowledge: 0, setup: 0 });
 function addUsage(bucket: UsageBucket, record: UsageRecord): UsageBucket {
@@ -284,6 +292,34 @@ export class ConversationPresentation {
   private notebook?: NotebookView;
   private notebookSeq = 0;
   private noticeSeq = 0;
+  // ---- v0.17 live cues ----
+  private cues: CopilotCue[] = [];
+  private cuesOn = false;
+
+  /**
+   * A finished live cue (delivered once by the copilot). Kept for the phone Cues list and offered to the
+   * glasses, whose scheduler decides whether and when it pops up. A repeated id replaces the stored cue.
+   */
+  public applyCue(cue: CopilotCue): void {
+    const title = cue.title?.replace(/\s+/gu, " ").trim(), body = cue.body?.replace(/\s+/gu, " ").trim() ?? "";
+    if (!cue.id || !title) return;
+    const stored: CopilotCue = { ...structuredClone(cue), title, body, sources: (cue.sources ?? []).filter(safeSource).map(source => ({ ...source })),
+      spokenAt: Number.isFinite(cue.spokenAt) ? cue.spokenAt : Date.now() };
+    const result = upsertById(this.cues, stored, LIMITS.cues);
+    this.cues = result.list;
+    if (result.added) {
+      this.unseen.qa++;
+      this.setPeek({ id: cue.id, tab: "qa", kind: "cue", title, text: body });
+    }
+    this.emit();
+  }
+
+  /** Setup → Live cues (or the mode preset) changed. Kept across reset(), like the mode. */
+  public setCuesEnabled(enabled: boolean): void {
+    if (this.cuesOn === enabled) return;
+    this.cuesOn = enabled;
+    this.emit();
+  }
 
   /**
    * Notes mode: the notebook changed. `confirmation` is the one-line glasses confirmation of a to-do
@@ -630,6 +666,8 @@ export class ConversationPresentation {
       claims: [...this.claims],
       verifying: [...this.verifying.keys()],
       ...(this.notebook ? { notebook: this.notebook } : {}),
+      cues: [...this.cues],
+      cuesEnabled: this.cuesOn,
     };
   }
 
@@ -669,6 +707,13 @@ export class ConversationPresentation {
     this.emit();
   }
 
+  /** Removes a notice card once what it reported is over. */
+  public clearNotice(id: string): void {
+    if (!this.feed.some(item => item.id === id && item.kind === "note")) return;
+    this.remove(id);
+    this.emit();
+  }
+
   public setInteraction(message?: string): void {
     this.glasses = { ...this.glasses, interaction: message };
     this.emit();
@@ -698,6 +743,7 @@ export class ConversationPresentation {
     this.people = [];
     this.claims = []; this.verifying.clear();
     this.notebook = undefined;
+    this.cues = [];
     this.emit();
   }
 

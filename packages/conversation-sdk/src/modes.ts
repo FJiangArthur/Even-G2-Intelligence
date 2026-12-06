@@ -14,6 +14,8 @@ export interface ModePresets {
   readonly responseStrategy: ResponseStrategy;
   /** Notes mode: the copilot lane maintains the session to-do list and running notes. */
   readonly noteTaking?: boolean;
+  /** v0.17: live cues pop up in this mode (absent = off). */
+  readonly cues?: boolean;
 }
 export interface ModeProfile {
   readonly id: ConversationMode;
@@ -26,6 +28,8 @@ export interface ModeProfile {
   readonly answer: string;
   /** Extra copilot guidance (fairness, tone, what matters). Empty for the default meeting behaviour. */
   readonly copilot: string;
+  /** v0.17: what live cues should look for in this mode. Only sent while cues are on; absent = the general cue rules. */
+  readonly cues?: string;
   /** What suggestedQuestions mean in this mode. */
   readonly suggestions: string;
   /** Summary focus. */
@@ -79,7 +83,7 @@ export const SPOKEN_LANGUAGE_RULE = "Write in the language being spoken in the c
 /** Uncertainty is for facts. Garbled speech is covered by SPEECH_RECOGNITION_RULE and is never reported. */
 const FACTS_RULE = "When a fact is not known, say so briefly instead of inventing it; this is about facts, never about unclear or unfinished speech.";
 
-const ALL_ON: ModePresets = Object.freeze({ summarize: true, concepts: true, conflicts: true, suggestions: true, implicitAsks: true, webGrounding: true, claims: true, people: true, autoAnswer: true, responseStrategy: "reactive" });
+const ALL_ON: ModePresets = Object.freeze({ summarize: true, concepts: true, conflicts: true, suggestions: true, implicitAsks: true, webGrounding: true, claims: true, people: true, autoAnswer: true, responseStrategy: "reactive", cues: true });
 
 const profile = (value: Omit<ModeProfile, "picker" | "selfQuestions" | "copilot" | "suggestions" | "guard" | "suggestionKinds" | "sayLines"> & Partial<Pick<ModeProfile, "picker" | "selfQuestions" | "copilot" | "suggestions" | "guard" | "suggestionKinds" | "sayLines">>): ModeProfile =>
   Object.freeze({ picker: true, selfQuestions: "ignore", copilot: "", suggestions: DEFAULT_SUGGESTIONS, ...value });
@@ -100,6 +104,7 @@ export const MODE_PROFILES: Readonly<Record<ConversationMode, ModeProfile>> = Ob
     copilot: "This is a technical discussion. Prefer precise engineering content: specs, numbers, interfaces, versions, constraints.",
     suggestions: "at most 5 sharp technical follow-up questions the WEARER could ask next, phrased as they would say them aloud: assumptions, numbers and units, scaling limits, failure modes, edge cases, trade-offs, interfaces and test evidence. Each with a short why. Never questions already asked or answered.",
     summary: "technical decisions, specs and numbers, open design questions, risks and owners",
+    cues: "specs, part numbers, interfaces and standards just named; lead times and availability (turn a lead time into a calendar date); the precondition, limit or failure mode of a design choice just stated; confident or hedged technical claims that a datasheet or official documentation settles. Name the document (datasheet, application note, SDK docs).",
     presets: ALL_ON,
   }),
   interviewer: profile({
@@ -112,6 +117,7 @@ export const MODE_PROFILES: Readonly<Record<ConversationMode, ModeProfile>> = Ob
     copilot: "The wearer is the interviewer; the other speaker is the candidate. Assess only job-relevant evidence from what the candidate actually said. Never infer or mention protected characteristics (age, gender, race, religion, disability, family status, nationality, accent).",
     suggestions: "at most 5 follow-up probes the INTERVIEWER (wearer) could ask the candidate next, phrased as they would say them aloud: ask for specifics the candidate glossed over, their own contribution versus the team's, numbers and outcomes, trade-offs they chose, and depth on claimed skills. Each with a short why. Never questions already asked or answered.",
     summary: "candidate evidence: concrete strengths and concerns, each tied to what the candidate said (scale, tools, outcomes, ownership); keyFacts are the candidate's checkable claims",
+    cues: "the candidate's checkable public claims (what a named technology, product, standard or method does, public figures, dates, how a technique works) and jargon the interviewer may not know. Never cue on the candidate as a person, their employers' private details, or anything touching protected characteristics (age, gender, race, religion, disability, family status, nationality, accent); never rate the candidate.",
     presets: Object.freeze({ ...ALL_ON, implicitAsks: false }),
   }),
   partner: profile({
@@ -131,6 +137,7 @@ export const MODE_PROFILES: Readonly<Record<ConversationMode, ModeProfile>> = Ob
     copilot: "This is a negotiation. Track offers, counteroffers, prices, volumes, deadlines and concessions exactly as stated.",
     suggestions: "at most 5 questions the WEARER could ask next to uncover the other side's interests, constraints, deadlines, decision process and flexibility, or to pin down vague terms. Phrased as they would say them aloud, each with a short why. Never questions already asked or answered.",
     summary: "terms on the table (offers, counteroffers, numbers, dates), concessions made, open issues and agreed points",
+    cues: "stated prices, discounts, volumes, payment terms and deadlines: do the arithmetic (totals, per-unit, percentage change against an earlier offer in the conversation, annualised cost) and check quoted list prices, market rates and standard terms against public sources. Facts only; never a tactic or a suggested move.",
     presets: Object.freeze({ ...ALL_ON }),
   }),
   learning: profile({
@@ -140,6 +147,7 @@ export const MODE_PROFILES: Readonly<Record<ConversationMode, ModeProfile>> = Ob
     copilot: "The wearer is learning. Explain unfamiliar concepts generously but accurately.",
     suggestions: sayLines("The wearer is learning from a lecture or talk: the lines show they followed the idea and take it further, such as how it applies, where its limits are, or how it compares with a related theory or school of thought."),
     summary: "study notes: key ideas, definitions, formulas, steps and examples in the order they were taught",
+    cues: "definitions and mechanisms are welcome here: a term the explanation depends on, why a stated result holds, a worked number for a formula just given, and corrections of misstated facts. Still one new fact per cue, never a recap of the lecture.",
     presets: Object.freeze({ ...ALL_ON, conflicts: false, claims: false, people: false }),
     sayLines: true,
   }),
@@ -176,7 +184,8 @@ export const MODE_PROFILES: Readonly<Record<ConversationMode, ModeProfile>> = Ob
     copilot: "The wearer is the candidate in a job interview; the other speaker is the interviewer. Track what the interviewer seems to be evaluating (skills, ownership, judgement, motivation, fit) from the questions they ask. Never invent experience or facts about the wearer.",
     suggestions: `at most 5 questions of two kinds. kind "they-ask": up to 3 questions the INTERVIEWER is likely to ask next, phrased as the interviewer would say them, so the wearer can prepare; why says what the interviewer would be checking. kind "ask-them": 1 or 2 good questions the CANDIDATE (wearer) could ask the interviewer about the role, team, expectations or next steps, phrased as the wearer would say them aloud; why says what the answer tells the wearer. Never questions already asked or answered.`,
     summary: "the interview so far: questions the interviewer asked, how each answer went, follow-ups the wearer owes and next steps; keyFacts are facts about the role, team, process and dates",
-    presets: Object.freeze({ ...ALL_ON, implicitAsks: false }),
+    // v0.17: live cues are off by default for the candidate (the spoken answers are the product here); Setup can turn them on.
+    presets: Object.freeze({ ...ALL_ON, implicitAsks: false, cues: false }),
     guard: CANDIDATE_GUARD, suggestionKinds: true,
   }),
   // Legacy mode: kept for stored settings and the gateway protocol, not offered in the picker.

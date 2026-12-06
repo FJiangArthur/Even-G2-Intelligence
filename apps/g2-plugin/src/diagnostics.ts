@@ -320,6 +320,12 @@ export function previousPageExit(): string | undefined {
   return previousExit ?? undefined;
 }
 
+/** Extra one-line states in the report header, by name (e.g. "audio tap"). A provider must never return secrets. */
+const reportLines = new Map<string, () => string | undefined>();
+export function setDiagnosticsLine(name: string, provider: (() => string | undefined) | undefined): void {
+  if (provider) reportLines.set(name, provider); else reportLines.delete(name);
+}
+
 /** Human-readable report for Setup → Diagnostics (copyable). */
 export function diagnosticsReport(): string {
   const nav = (() => { try { return (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined)?.type ?? "unknown"; } catch { return "unknown"; } })();
@@ -332,6 +338,7 @@ export function diagnosticsReport(): string {
     `log storage: ${remote ? "Even bridge + WebView" : "WebView only"}${lastHeartbeat?.stalls ? ` · stalls this run: ${lastHeartbeat.stalls}, longest ${((lastHeartbeat.maxStall ?? 0) / 1000).toFixed(1)} s` : ""}${bridgeHealth() ? ` · Even bridge: ${bridgeHealth()}` : ""}`,
     ...(memory ? [`js heap: ${(memory.usedJSHeapSize / 1048576).toFixed(1)} MB of ${(memory.jsHeapSizeLimit / 1048576).toFixed(0)} MB`] : []),
     `microphone: ${micProbeState()}`,
+    ...[...reportLines].flatMap(([name, provider]) => { let text: string | undefined; try { text = provider(); } catch { text = undefined; } return text ? [`${name}: ${text}`] : []; }),
     "",
     // The `mic` / `mic-sdk` lines (one pair per 10 s while audio arrives) are merged in by time.
     ...mergeEvents(readDiagnostics(), micEvents()).map(e => `${e.t}  ${e.kind}${e.detail ? `  ${e.detail}` : ""}`),

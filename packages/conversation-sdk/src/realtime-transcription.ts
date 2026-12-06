@@ -1,4 +1,5 @@
 import { AUTO_SPEECH_LANGUAGE, DirectProviderError, directFetch, httpFailure, isAutoSpeechLanguage, OPENAI_BASE, speechLanguageHint, type DirectFetch } from "./direct-providers.js";
+import { realtimeLanguageCodes, speechLanguagesFromLocale, TRANSCRIPTION_PROMPT_MAX, type TranscriptionDelay } from "./speech-languages.js";
 
 /** Minimal browser WebSocket surface so tests can inject a fake socket. */
 export interface RealtimeSocketLike {
@@ -57,19 +58,75 @@ export function pcm16Base64(samples: Int16Array): string {
   return btoa(binary);
 }
 export { AUTO_SPEECH_LANGUAGE, isAutoSpeechLanguage, speechLanguageHint };
-/** `locale` "auto" (mixed languages, v0.16) sends no `languages` list, so recognition is not pinned to one language. */
-export function realtimeSessionConfig(prompt?: string, locale?: string): Record<string, unknown> {
-  const language = speechLanguageHint(locale);
-  const cleanPrompt = prompt?.replace(/\s+/g, " ").trim().slice(-200);
+/**
+ * Optional fields of the transcription session, in the order they are given up when the server rejects a
+ * `session.update`. `delay` first: the API reference lists it for another model only, while the guide's own
+ * gpt-live-transcribe example sets it. `prompt` last: it was sent by every earlier version.
+ */
+export const REALTIME_SESSION_FIELDS = ["delay", "keywords", "noise_reduction", "languages", "prompt"] as const;
+export type RealtimeSessionField = typeof REALTIME_SESSION_FIELDS[number];
+/** What a transcription session asks for (v0.16.1). Every field is optional and may be left out after a rejection. */
+export interface RealtimeSessionOptions {
+  /** Spoken languages as tags ("en", "zh-CN", "yue"); empty or absent sends no `languages` list. */
+  readonly languages?: readonly string[];
+  /** `null` sends no delay. Absent: "low", as before. */
+  readonly delay?: TranscriptionDelay | null;
+  readonly noiseReduction?: "far_field" | "near_field";
+  readonly keywords?: readonly string[];
+  /** Description of the recording or its setting; at most TRANSCRIPTION_PROMPT_MAX characters are sent. */
+  readonly prompt?: string;
+}
+const NO_FIELDS: ReadonlySet<RealtimeSessionField> = new Set();
+/**
+ * The `session` object of a transcription session. Two call forms:
+ * - `(options, undefined, omit)`: v0.16.1. `omit` names optional fields to leave out (rejected earlier).
+ * - `(prompt, locale)`: the older form. `locale` "auto" sends no `languages` list; any other locale pins
+ *   its language (Chinese as "zh-cn", never the undocumented bare "zh"). The last 200 characters of `prompt` are sent.
+ */
+export function realtimeSessionConfig(source?: string | RealtimeSessionOptions, locale?: string, omit: ReadonlySet<RealtimeSessionField> = NO_FIELDS): Record<string, unknown> {
+  const options: RealtimeSessionOptions = typeof source === "object" && source !== null ? source
+    : { languages: speechLanguagesFromLocale(locale), ...(source ? { prompt: source.replace(/\s+/g, " ").trim().slice(-TRANSCRIPTION_PROMPT_MAX) } : {}) };
+  const has = (field: RealtimeSessionField) => !omit.has(field);
+  const languages = has("languages") ? realtimeLanguageCodes(options.languages) : [];
+  const prompt = has("prompt") ? options.prompt?.replace(/\s+/g, " ").trim().slice(0, TRANSCRIPTION_PROMPT_MAX) : undefined;
+  const delay = has("delay") ? options.delay === undefined ? "low" : options.delay : null;
+  const keywords = has("keywords") ? (options.keywords ?? []).filter(term => typeof term === "string" && term.trim()) : [];
   return {
     type: "transcription",
     audio: { input: {
       format: { type: "audio/pcm", rate: 24000 },
-      transcription: { model: REALTIME_TRANSCRIPTION_MODEL, delay: "low", ...(cleanPrompt ? { prompt: cleanPrompt } : {}), ...(language ? { languages: [language] } : {}) },
+      ...(has("noise_reduction") && options.noiseReduction ? { noise_reduction: { type: options.noiseReduction } } : {}),
+      transcription: { model: REALTIME_TRANSCRIPTION_MODEL, ...(delay ? { delay } : {}), ...(prompt ? { prompt } : {}), ...(keywords.length ? { keywords } : {}), ...(languages.length ? { languages } : {}) },
       // gpt-live-transcribe does not support server VAD; turns are committed by the client.
       turn_detection: null,
     } },
   };
+}
+/** The optional fields a session object carries. */
+export function realtimeSessionFields(session: Record<string, unknown>): RealtimeSessionField[] {
+  const input = ((session.audio as { input?: Record<string, unknown> } | undefined)?.input ?? {}) as { noise_reduction?: unknown; transcription?: Record<string, unknown> };
+  const transcription = input.transcription ?? {};
+  return REALTIME_SESSION_FIELDS.filter(field => field === "noise_reduction" ? input.noise_reduction !== undefined : transcription[field] !== undefined);
+}
+/** Counters of one transcriber (no text). Audio is counted in 24 kHz samples. */
+export interface RealtimeTranscriberStats {
+  /** Sockets opened; the first is the connection, every further one a reconnect. */
+  readonly opens: number;
+  readonly sentSamples: number;
+  /** Audio not sent: the socket's send buffer was over its bound, or the offline queue was full. */
+  readonly skippedSamples: number;
+  readonly emptyTurns: number;
+  readonly failedTurns: number;
+  /** Committed turns lost with a dropped socket. */
+  readonly lostTurns: number;
+  /** Committed turns finished from their streamed words (or failed) because no result came in time. */
+  readonly timedOutTurns: number;
+  /** Optional session fields the server rejected and that are no longer sent. */
+  readonly rejected: readonly RealtimeSessionField[];
+  /** Optional fields of the last session sent. */
+  readonly fields: readonly RealtimeSessionField[];
+  /** The server confirmed the last `session.update`. */
+  readonly accepted: boolean;
 }
 
 export interface RealtimeTranscriberOptions<T> {
@@ -77,8 +134,15 @@ export interface RealtimeTranscriberOptions<T> {
   readonly key: string;
   readonly locale?: string;
   readonly webSocketFactory?: RealtimeSocketFactory;
-  /** Recent transcript context; last 200 chars are sent as the transcription prompt. */
+  /** Recent transcript context; last 200 chars are sent as the transcription prompt. Not used when `session` is given. */
   readonly prompt?: () => string;
+  /**
+   * v0.16.1: languages, delay, noise reduction, keywords and prompt of the session, read each time the socket
+   * opens (and by refreshSession). When absent the session is built from `locale` and `prompt` as before.
+   */
+  readonly session?: () => RealtimeSessionOptions | undefined;
+  /** Diagnostics, never text: "session-rejected" (detail: the field given up), "session-accepted", "session-refreshed", "secret-options", "reconnected". */
+  readonly onNotice?: (kind: string, detail: string) => void;
   readonly onPartial: (turn: T, text: string) => void;
   /** Live words for the item still being spoken (before commit). gpt-live-transcribe streams
    * these ~200-400 ms behind the audio; they are the continuous caption. */
@@ -86,6 +150,8 @@ export interface RealtimeTranscriberOptions<T> {
   /** Called in commit order, even when the provider completes items out of order. */
   readonly onCompleted: (turn: T, text: string, completedAt: number) => void;
   readonly onError: (error: DirectProviderError, turn?: T) => void;
+  /** A committed turn came back with no words at all (nothing is shown for it). */
+  readonly onEmpty?: (turn: T) => void;
   readonly reconnectBaseMs?: number;
   readonly maxReconnects?: number;
 }
@@ -126,7 +192,14 @@ export class RealtimeTranscriber<T> {
   private attempts = 0;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private generation = 0;
-  private sentPrompt = "";
+  /** Optional session fields the server rejected: left out for the rest of this transcriber's life. */
+  private omitted = new Set<RealtimeSessionField>();
+  /** A session.update is unanswered: an error now is taken as its rejection. */
+  private sessionPending = false;
+  private sessionFields: RealtimeSessionField[] = [];
+  private sessionSignature = "";
+  private sessionAccepted = false;
+  private counts = { opens: 0, sentSamples: 0, skippedSamples: 0, emptyTurns: 0, failedTurns: 0, lostTurns: 0, timedOutTurns: 0 };
   /** Last time the server sent anything; a suspended WebView can leave a dead-but-"open" socket. */
   private lastServerEventAt = 0;
   private ready = false;
@@ -192,6 +265,67 @@ export class RealtimeTranscriber<T> {
     this.outbox = []; this.replay = []; this.turns = []; this.byItem.clear(); this.awaitingCommit = []; this.earlyResults.clear(); this.pendingInput = []; this.live.clear();
   }
 
+  stats(): RealtimeTranscriberStats {
+    return { ...this.counts, rejected: REALTIME_SESSION_FIELDS.filter(field => this.omitted.has(field)), fields: [...this.sessionFields], accepted: this.sessionAccepted };
+  }
+  /**
+   * Sends the session again when its options changed (new keywords). Only at a safe point: connected, no
+   * audio of an open turn on the server, no committed turn unfinished. A session.update sent right before a
+   * commit was seen to blank that item (see commit()), so this is for the pause between turns. False when
+   * nothing was sent.
+   */
+  refreshSession(): boolean {
+    const socket = this.socket;
+    if (this.closed || !socket || !this.ready || socket.readyState !== OPEN) return false;
+    if (this.replaySamples || this.pendingInputSamples || this.turns.length || this.sessionPending) return false;
+    if (JSON.stringify(this.sessionConfig()) === this.sessionSignature) return false;
+    try { this.sendSession(socket); } catch { return false; }
+    this.notice("session-refreshed", this.sessionFields.join(", ") || "no optional fields");
+    return true;
+  }
+  private notice(kind: string, detail: string): void { try { this.options.onNotice?.(kind, detail); } catch { /* host isolation */ } }
+  /** The session to ask for now: host options (or the older locale + prompt form) without the rejected fields. */
+  private sessionConfig(withPrompt = true): Record<string, unknown> {
+    let host: RealtimeSessionOptions | undefined;
+    try { host = this.options.session?.(); } catch { host = undefined; }
+    if (host) return realtimeSessionConfig(withPrompt ? host : { ...host, prompt: undefined }, undefined, this.omitted);
+    const prompt = withPrompt ? this.options.prompt?.().replace(/\s+/g, " ").trim().slice(-TRANSCRIPTION_PROMPT_MAX) : undefined;
+    return realtimeSessionConfig({ languages: speechLanguagesFromLocale(this.options.locale), ...(prompt ? { prompt } : {}) }, undefined, this.omitted);
+  }
+  private sendSession(socket: RealtimeSocketLike): void {
+    const session = this.sessionConfig();
+    socket.send(JSON.stringify({ type: "session.update", session }));
+    this.sessionPending = true; this.sessionAccepted = false;
+    this.sessionFields = realtimeSessionFields(session); this.sessionSignature = JSON.stringify(session);
+  }
+  /**
+   * An `error` while a session.update is unanswered: the server rejected it, and the session would go on
+   * without any of its options. Give up one optional field (the one the error names, else the most
+   * doubtful one still sent) and send the session again. False when the error is not about the session or
+   * nothing optional is left to give up.
+   */
+  private sessionRejected(error: { type?: unknown; code?: unknown; param?: unknown; message?: unknown }): boolean {
+    const socket = this.socket;
+    if (!this.sessionPending || !socket || socket.readyState !== OPEN) return false;
+    const type = typeof error.type === "string" ? error.type : "", code = typeof error.code === "string" ? error.code : "";
+    if (type && type !== "invalid_request_error") return false;
+    if (/^(?:input_audio_buffer|conversation|rate_limit)/u.test(code)) return false;
+    const sent = this.sessionFields.filter(field => !this.omitted.has(field));
+    if (!sent.length) return false;
+    // Used to choose the field only; provider text is never shown or logged.
+    const hint = `${typeof error.param === "string" ? error.param : ""} ${typeof error.message === "string" ? error.message : ""}`.toLowerCase();
+    const field = sent.find(name => hint.includes(name)) ?? sent[0]!;
+    this.omitted.add(field);
+    this.notice("session-rejected", `${field} given up${code ? ` · ${code.slice(0, 60).replace(/[^a-z0-9_.-]/giu, "")}` : ""}`);
+    try { this.sendSession(socket); } catch { /* close handler reconnects */ }
+    return true;
+  }
+  private sessionSettled(): void {
+    if (!this.sessionPending) return;
+    this.sessionPending = false; this.sessionAccepted = true;
+    this.notice("session-accepted", this.sessionFields.join(", ") || "no optional fields");
+  }
+
   /**
    * After the app returns from the background (Android may suspend the WebView), a socket can look
    * open but be dead. If nothing arrived for idleMs, drop it and let the normal reconnect-with-replay run.
@@ -237,8 +371,8 @@ export class RealtimeTranscriber<T> {
     if (socket && this.ready && socket.readyState === OPEN) {
       // Slow or dead uplink: do not pile more audio into the socket buffer. Control messages still go,
       // so a commit keeps its acknowledgement deadline and a dead socket is still found.
-      if (samples && (socket.bufferedAmount ?? 0) > MAX_BUFFERED_BYTES) return;
-      try { socket.send(message); this.sentBytes += message.length; return; } catch { /* fall through to queue */ }
+      if (samples && (socket.bufferedAmount ?? 0) > MAX_BUFFERED_BYTES) { this.counts.skippedSamples += samples; return; }
+      try { socket.send(message); this.sentBytes += message.length; this.counts.sentSamples += samples; return; } catch { /* fall through to queue */ }
     }
     if (samples) {
       // Bound the open turn to its newest 30 s; committed turns ahead of it are left alone.
@@ -247,10 +381,10 @@ export class RealtimeTranscriber<T> {
       for (let i = start; i < this.outbox.length; i++) turnSamples += this.outbox[i]!.samples;
       while (start < this.outbox.length && turnSamples + samples > MAX_OUTBOX_TURN_SAMPLES) {
         const [oldest] = this.outbox.splice(start, 1);
-        turnSamples -= oldest!.samples; this.outboxSamples -= oldest!.samples;
+        turnSamples -= oldest!.samples; this.outboxSamples -= oldest!.samples; this.counts.skippedSamples += oldest!.samples;
       }
     }
-    if (this.outboxSamples + samples > MAX_REPLAY_SAMPLES) return;
+    if (this.outboxSamples + samples > MAX_REPLAY_SAMPLES) { this.counts.skippedSamples += samples; return; }
     this.outbox.push({ data: message, samples }); this.outboxSamples += samples;
   }
   /** Index of the first queued message after the last queued commit (start of the open turn). */
@@ -271,20 +405,37 @@ export class RealtimeTranscriber<T> {
     }).finally(() => { if (generation === this.generation) this.connecting = undefined; });
   }
   private async mint(signal: AbortSignal): Promise<string> {
-    try {
+    const request = async (session: Record<string, unknown>): Promise<string> => {
       const response = await directFetch(this.options.fetch, `${OPENAI_BASE}/realtime/client_secrets`, {
         method: "POST", headers: { Authorization: `Bearer ${this.options.key}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ session: realtimeSessionConfig(undefined, this.options.locale) }), signal,
+        body: JSON.stringify({ session }), signal,
       }, "OpenAI realtime");
       const value: unknown = await response.json();
       const record = typeof value === "object" && value !== null ? value as { value?: unknown; client_secret?: { value?: unknown } } : {};
       const token = typeof record.value === "string" ? record.value : typeof record.client_secret?.value === "string" ? record.client_secret.value : undefined;
       if (!token) throw new DirectProviderError("provider-response", "OpenAI returned no realtime client secret.");
       return token;
-    } catch (error) {
+    };
+    const status = (error: unknown, pattern: RegExp) => error instanceof DirectProviderError && pattern.test(error.message);
+    // The prompt is not part of the secret request (as before); it goes with the session.update on open.
+    const session = this.sessionConfig(false);
+    try { return await request(session); }
+    catch (error) {
       // Accounts/endpoints without client secret minting: fall back to the key in the same subprotocol.
-      if (error instanceof DirectProviderError && /HTTP (?:400|404)\b/.test(error.message)) return this.options.key;
-      throw error;
+      if (status(error, /HTTP 404\b/)) return this.options.key;
+      if (!status(error, /HTTP 400\b/)) throw error;
+      // HTTP 400 can also mean an option of the session was refused. Ask once more with none of them, so a
+      // refused option does not move the session onto the long-lived key; the session.update on open then
+      // finds which field it was.
+      if (!realtimeSessionFields(session).length) return this.options.key;
+      try {
+        const token = await request(realtimeSessionConfig({ delay: null }));
+        this.notice("secret-options", "client secret refused with session options, granted without them");
+        return token;
+      } catch (second) {
+        if (status(second, /HTTP (?:400|404)\b/)) return this.options.key;
+        throw second;
+      }
     }
   }
   private async open(generation: number): Promise<void> {
@@ -318,13 +469,12 @@ export class RealtimeTranscriber<T> {
         // The back-off counter is reset by the first server message, not here: a socket that opens
         // and closes straight away must keep backing off.
         opened = true; clearTimeout(timer); this.reportedDown = undefined; this.lastServerEventAt = this.readyAt = Date.now();
-        const prompt = this.options.prompt?.().replace(/\s+/g, " ").trim().slice(-200) ?? "";
-        this.sentPrompt = prompt;
         this.sentBytes = 0; this.wireSeen = -Infinity; this.wireSeenAt = this.readyAt;
+        if (this.counts.opens++) this.notice("reconnected", `socket ${this.counts.opens}`);
         try {
-          socket.send(JSON.stringify({ type: "session.update", session: realtimeSessionConfig(prompt, this.options.locale) }));
+          this.sendSession(socket);
           const queued = this.outbox; this.outbox = []; this.outboxSamples = 0;
-          for (const message of queued) { socket.send(message.data); this.sentBytes += message.data.length; }
+          for (const message of queued) { socket.send(message.data); this.sentBytes += message.data.length; this.counts.sentSamples += message.samples; }
         } catch { /* close handler reconnects */ }
         // Turns committed while disconnected went out in that burst; they are on the wire once it has drained.
         for (const turn of this.turns) { turn.mark = this.sentBytes; turn.wiredAt = undefined; }
@@ -346,6 +496,7 @@ export class RealtimeTranscriber<T> {
     // Committed turns on the old socket are lost; report them in order and keep going.
     clearTimeout(this.watchTimer); this.watchTimer = undefined;
     const lost = this.turns.filter(turn => turn.text === undefined && !turn.failed);
+    this.counts.lostTurns += lost.length; this.sessionPending = false;
     this.turns = []; this.byItem.clear(); this.awaitingCommit = []; this.earlyResults.clear();
     for (const turn of lost) this.options.onError(new DirectProviderError("provider-network", "Realtime transcription connection dropped; one turn was lost.", true), turn.meta);
     // Replay the current uncommitted turn on the new socket.
@@ -425,6 +576,7 @@ export class RealtimeTranscriber<T> {
     }
     // The server is alive but this turn never finished: keep the streamed words, or report it, and move on.
     const partial = head.partial.trim();
+    this.counts.timedOutTurns++;
     if (partial) { head.text = partial; head.completedAt = now; } else head.failed = true;
     this.flush();
   }
@@ -436,6 +588,8 @@ export class RealtimeTranscriber<T> {
     let event: Record<string, unknown>;
     try { const parsed: unknown = JSON.parse(String(data)); if (typeof parsed !== "object" || parsed === null) return; event = parsed as Record<string, unknown>; } catch { return; }
     const itemId = typeof event.item_id === "string" ? event.item_id : undefined;
+    // The server confirmed the session, or is transcribing with it: later errors are not about the session.
+    if (typeof event.type === "string" && (/session\.updated$/u.test(event.type) || event.type === "input_audio_buffer.committed" || event.type.startsWith("conversation.item.input_audio_transcription."))) this.sessionSettled();
     switch (event.type) {
       case "input_audio_buffer.committed": {
         const turn = this.awaitingCommit.shift();
@@ -483,13 +637,16 @@ export class RealtimeTranscriber<T> {
         return;
       }
       case "error": {
-        const error = typeof event.error === "object" && event.error !== null ? event.error as { type?: unknown; code?: unknown } : {};
+        const error = typeof event.error === "object" && event.error !== null ? event.error as { type?: unknown; code?: unknown; param?: unknown; message?: unknown } : {};
         if (error.code === "input_audio_buffer_commit_empty") {
           // The server rejected an empty commit: drop the oldest awaiting turn silently.
           const turn = this.awaitingCommit.shift(); if (turn) { this.turns = this.turns.filter(t => t !== turn); }
           return;
         }
         const auth = error.type === "authentication_error" || error.code === "invalid_api_key" || error.code === "unauthorized";
+        // v0.16.1: a rejected session.update used to be reported once and then ignored, leaving a session
+        // without language, delay or prompt for the rest of the conversation.
+        if (!auth && this.sessionRejected(error)) return;
         this.options.onError(auth ? httpFailure("OpenAI realtime", 401) : new DirectProviderError("provider-response", "OpenAI Realtime reported a transcription error.", true));
         if (auth) this.close();
         return;
@@ -502,8 +659,9 @@ export class RealtimeTranscriber<T> {
       const turn = this.turns[0]!;
       if (turn.text === undefined && !turn.failed) break;
       this.turns.shift(); if (turn.itemId) this.byItem.delete(turn.itemId);
-      if (turn.failed) this.options.onError(new DirectProviderError("provider-response", "OpenAI could not transcribe one speech turn.", true), turn.meta);
-      else if (turn.text) { try { this.options.onCompleted(turn.meta, turn.text, turn.completedAt ?? Date.now()); } catch { /* host isolation */ } }
+      if (turn.failed) { this.counts.failedTurns++; this.options.onError(new DirectProviderError("provider-response", "OpenAI could not transcribe one speech turn.", true), turn.meta); }
+      else if (!turn.text) { this.counts.emptyTurns++; try { this.options.onEmpty?.(turn.meta); } catch { /* host isolation */ } }
+      else { try { this.options.onCompleted(turn.meta, turn.text, turn.completedAt ?? Date.now()); } catch { /* host isolation */ } }
       // The next turn was waiting behind this one; its own wait for a result starts now.
       const next = this.turns[0];
       if (next) next.headAt ??= Date.now();

@@ -5,6 +5,7 @@ import {
   answerMetaLine,
   answerModelOptionsMarkup,
   companionMarkup,
+  cueModelOptionsMarkup,
   FEED_FOLLOW_SLACK_PX,
   feedFollowDelta,
   panelScrollTop,
@@ -327,5 +328,47 @@ describe("v0.7 tabbed pixel HUD", () => {
     expect(styles).toMatch(/prefers-reduced-motion: reduce\)\s*\{\s*\*, \*::before, \*::after \{ animation: none !important/u);
     expect(styles).toMatch(/prefers-color-scheme: light/u);
     expect(styles).toMatch(/\.is-partial > p::after/u);
+  });
+});
+
+describe("v0.17 live cues on the phone", () => {
+  const markup = companionMarkup();
+  it("offers the Live cues switch with the other copilot toggles and a cue model picker with the answer models", () => {
+    const group = /<fieldset class="toggle-group">[\s\S]*?<\/fieldset>/u.exec(markup)![0];
+    expect(group).toMatch(/<label class="toggle" for="copilot-cues"><input id="copilot-cues" type="checkbox" \/><span>Live cues<small>[^<]{40,200}<\/small>/u);
+    expect(group.indexOf('id="copilot-cues"')).toBeLessThan(group.indexOf('id="copilot-summarize"'));
+    const picker = /<select id="cue-model">([\s\S]*?)<\/select>/u.exec(markup)![1]!;
+    for (const model of ANSWER_MODELS) expect(picker).toContain(`value="${model.id}"`);
+    expect(picker).not.toContain("Custom model id");
+    expect(markup.indexOf('id="cue-model"')).toBeGreaterThan(markup.indexOf('id="copilot-model"'));
+    // Both are read from and written to the form, so they are saved and reach the copilot.
+    expect(uiSource).toContain('copilotCues: this.input("copilot-cues").checked');
+    expect(uiSource).toContain('this.input("copilot-cues").checked = cuesEnabled(config)');
+    expect(uiSource).toMatch(/cueModel: this\.select\("cue-model"\)\.value \|\|/u);
+  });
+
+  it("says in the picker which models cannot search the web, and under it who writes sourced cues", () => {
+    // From the model catalog / provider registry, not a list kept in the UI.
+    expect(cueModelOptionsMarkup("deepseek")).toContain('<option value="deepseek-flash">DeepSeek Flash · fast, cheap (recommended) · default</option>');
+    expect(cueModelOptionsMarkup("deepseek")).toContain('<option value="deepseek-v4-pro">DeepSeek V4 Pro · strongest · no web search</option>');
+    for (const option of cueModelOptionsMarkup("qwen").match(/<option[^>]*>[^<]*<\/option>/gu)!) expect(option).toContain(" · no web search");
+    expect(cueModelOptionsMarkup("zhipu")).not.toContain("no web search");
+    expect(cueModelOptionsMarkup()).not.toContain("no web search"); // every OpenAI catalog model can search
+    expect(uiSource).toContain('cueModelCanSearch(providerId, model.id) ? "" : " · no web search"');
+    expect(markup).toMatch(/<select id="cue-model">[\s\S]*?<\/select>\s*<\/label>\s*<p id="cue-model-note" class="field-note" role="status"><\/p>/u);
+    // The note follows the provider, the keys entered, the cue and copilot models and the two switches; it warns when cues will be unsourced.
+    expect(uiSource).toContain('cueGrounding(providerId, this.select("cue-model").value, has, { copilotModel: this.select("copilot-model").value, webGrounding: this.input("copilot-web-grounding").checked })');
+    expect(uiSource).toContain('cueNote.classList.toggle("is-warning", cuesOn && !grounding.grounded)');
+    expect(knowledgeSource).toContain("While Live cues are on, cues check them instead");
+  });
+
+  it("lists cues in the Q&A tab with the existing card pattern and re-renders when they change", () => {
+    expect(uiSource).toContain("const nodes: Node[] = [...this.renderCues(snapshot)];");
+    expect(uiSource).toMatch(/case "qa": return JSON\.stringify\(\[[^\n]*snapshot\.cues \?\? \[\], snapshot\.cuesEnabled === true/u);
+    const render = /private renderCues\([\s\S]*?\n  \}\n/u.exec(uiSource)![0];
+    expect(render).toContain("[...cues].reverse()"); // newest first
+    for (const part of ["CUE_TAG[cue.type]", "cue.title", "cue.body", "cue.trigger", "sourceList(cue.sources", "cue.model", "cue.latencyMs", "cue.spokenAt"]) expect(render).toContain(part);
+    expect(render).not.toContain("innerHTML"); // cue text is untrusted: text nodes only
+    for (const name of ["card-list", "card-head", "card-title", "card-body", "status-pill", "ask-kind", "panel-meta"]) expect(styles).toContain(`.${name}`);
   });
 });

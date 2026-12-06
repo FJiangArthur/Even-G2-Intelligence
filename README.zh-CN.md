@@ -120,7 +120,7 @@ Helix 是一个开源的 [Even Hub](https://hub.evenrealities.com/docs/get-start
 |---|---|
 | OpenAI | Realtime `gpt-live-transcribe`、`gpt-transcribe`、`gpt-4o-mini-transcribe`、`whisper-1` |
 | Deepgram | `nova-3` |
-| Soniox | `stt-rt-v5` |
+| Soniox | `stt-rt-v6` (streaming) |
 
 选择非 OpenAI 的回答服务商之前，需要知道：
 

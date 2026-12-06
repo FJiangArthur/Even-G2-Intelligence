@@ -203,9 +203,9 @@ const DENSE_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Sc
 function spokenWeight(entries: readonly HistoryEntry[]): number {
   return spoken(entries).reduce((sum, entry) => sum + (entry.text.match(DENSE_SCRIPT)?.length ?? 0) * 2, spokenChars(entries));
 }
-/** A fact check, or an answer to a question that was spoken (not a tap): short, but something Helix was used for. */
+/** A fact check, a delivered live cue (v0.17), or an answer to a question that was spoken (not a tap): short, but something Helix was used for. */
 function hasSpokenExchange(entries: readonly HistoryEntry[]): boolean {
-  if (entries.some(entry => entry.kind === "fact-check" && entry.text.trim())) return true;
+  if (entries.some(entry => (entry.kind === "fact-check" || entry.kind === "cue") && entry.text.trim())) return true;
   return entries.some(entry => entry.kind === "answer" && entry.text.trim()) && entries.some(entry => entry.kind === "question" && !contextAskScope(entry) && entry.text.trim());
 }
 /** True when every saved line of `copy` is also in `keep` (and, for a copy without lines, its summary and key facts are the same). */

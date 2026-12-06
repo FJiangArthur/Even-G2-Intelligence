@@ -154,11 +154,12 @@ export function sessionToMarkdown(session: HistorySession, entries: readonly His
   for (const entry of ordered) {
     if (entry.metadata?.origin === "omi-summary") continue;
     // Fact-checks are stored as "claim\nsummary": keep the two parts apart on one line.
-    const text = safeMd(entry.kind === "fact-check" ? entry.text.split(/\n+/u).map(cleanLine).filter(Boolean).join(" — ") : cleanLine(entry.text));
+    const text = safeMd(entry.kind === "fact-check" || entry.kind === "cue" ? entry.text.split(/\n+/u).map(cleanLine).filter(Boolean).join(" — ") : cleanLine(entry.text));
     if (!text) continue;
     let line: string;
     if (entry.kind === "answer") line = `> ${HELIX_SPEAKER}: ${text}`;
     else if (entry.kind === "fact-check") line = `> ${HELIX_SPEAKER} check: ${text}`;
+    else if (entry.kind === "cue") line = `> ${HELIX_SPEAKER} cue: ${text}`;
     else if (entry.kind === "question") {
       // Detected questions repeat the transcript; only typed questions add information.
       if (spoken.includes(normal(text))) continue;
@@ -359,11 +360,12 @@ function parseMarkdown(markdown: string, fileName: string, options: MarkdownImpo
     if (quote) {
       flush();
       const content = quote[1]!.replace(/^\[![\w-]+\][+-]?\s*/u, "");
-      const helix = /^(?:\*\*)?(Helix check|Asked Helix|Helix)(?:\*\*)?:\s*(?:\*\*)?\s*(.*)$/iu.exec(content);
+      const helix = /^(?:\*\*)?(Helix check|Helix cue|Asked Helix|Helix)(?:\*\*)?:\s*(?:\*\*)?\s*(.*)$/iu.exec(content);
       if (helix) {
         const label = helix[1]!.toLowerCase(), text = plain(helix[2]!, tags);
         add(label === "helix" ? { kind: "answer", text, speaker: HELIX_SPEAKER, origin: "obsidian-answer" }
           : label === "helix check" ? { kind: "fact-check", text, speaker: HELIX_SPEAKER, origin: "obsidian-check" }
+          : label === "helix cue" ? { kind: "cue", text, speaker: HELIX_SPEAKER, origin: "obsidian-cue" }
           : { kind: "question", text, speaker: "You", origin: "obsidian-question" });
         continue;
       }

@@ -56,7 +56,7 @@ async function start(options: { listen?: boolean; source?: AudioInputSource; rep
     await controller.startListening();
     await vi.waitFor(() => expect(presentation.snapshot().status).toBe("listening"));
   }
-  const frame = (source: AudioInputSource = controller.micSource) =>
+  const frame = (source: AudioInputSource = controller.micSource as AudioInputSource) =>
     bridge.emit({ audioEvent: new AudioEvent({ audioPcm: new Uint8Array(640).fill(7), source, speakerRole: AudioSpeakerRole.Other }) });
   /** One audio event every 24 ms (42 a second, the measured rate) for `ms`. */
   const deliver = async (ms: number): Promise<void> => {

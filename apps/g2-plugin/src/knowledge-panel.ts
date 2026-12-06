@@ -329,7 +329,7 @@ export class KnowledgePanel {
     const localLabel = el("label", "toggle"); localLabel.htmlFor = this.local.id;
     localLabel.append(this.local, this.toggleText("Use saved knowledge in answers", "Answers may cite earlier sessions from all three sources and the PDFs you added. Off: nothing saved is read or synced"));
     const webLabel = el("label", "toggle"); webLabel.htmlFor = this.web.id;
-    webLabel.append(this.web, this.toggleText("Live web fact check", "Short claims are checked as you talk"));
+    webLabel.append(this.web, this.toggleText("Live web fact check", "Short claims are checked as you talk. While Live cues are on, cues check them instead"));
     const disclosure = el("p", "field-note", "When enabled, short speech claims are sent to the web search of your answer provider (OpenAI by default; see Setup → Copilot). Search incurs provider charges. Checks may take time and do not verify every utterance. Saved knowledge includes the summaries, key facts and concepts of imported conversations and notes.");
     this.local.addEventListener("change", () => { void controller.setLocalMemoryEnabled(this.local.checked); });
     this.web.addEventListener("change", () => { void controller.setLiveWebFactCheckEnabled(this.web.checked); });

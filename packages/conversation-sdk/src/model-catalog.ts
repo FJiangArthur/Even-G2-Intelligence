@@ -58,7 +58,7 @@ export const TRANSCRIPTION_CATALOG: readonly TranscriptionModelInfo[] = Object.f
   { profileId: "openai-compatible", model: "gpt-4o-mini-transcribe", label: "OpenAI GPT-4o mini transcribe", pricePerMinute: 0.003, deprecated: "Shuts down 2027-02-26" },
   { profileId: "openai-whisper", model: "whisper-1", label: "OpenAI Whisper · whisper-1", pricePerMinute: 0.006, deprecated: "Shuts down 2027-02-26" },
   { profileId: "deepgram", model: "nova-3", label: "Deepgram Nova-3" },
-  { profileId: "soniox", model: "stt-rt-v5", label: "Soniox stt-rt-v5" },
+  { profileId: "soniox", model: "stt-rt-v6", label: "Soniox live · stt-rt-v6 (streaming, mixed languages)" },
 ]);
 
 /** $10 per 1k web_search calls; search content tokens bill at model rates (already in usage). */

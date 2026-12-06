@@ -8,12 +8,21 @@ import {
   DEFAULT_COPILOT_MODEL,
   answerLengthProfile,
   answerProviderInfo,
+  cueGrounding,
+  cueModelCanSearch,
   providerLimitations,
   providerModel,
   searchAvailability,
   MODE_PROFILES,
   PICKER_MODES,
   TRANSCRIPTION_CATALOG,
+  SPEECH_LANGUAGES,
+  TRANSCRIPTION_ACCURACIES,
+  cleanSpeechLanguages,
+  cleanTranscriptionAccuracy,
+  cleanTranscriptionNoiseReduction,
+  speechLanguageLabel,
+  transcriptionDelay,
   modeProfile,
   formatMs,
   formatUsd,
@@ -29,18 +38,21 @@ import { HistoryPanel, copyToClipboard, sourceLink } from "./history-panel";
 import { KnowledgePanel } from "./knowledge-panel";
 import { PeoplePanel } from "./people-panel";
 import * as glassesHud from "./glasses-hud";
+import { CUE_TAG } from "./glasses-hud";
 import type { G2ConversationController } from "./controller";
 import { SHORTCUT_ACTIONS, type ShortcutActionId } from "./shortcut-actions";
+import { MAC_TAP_SOURCE, tapCaptureText, tapStateText, type TapConnectionMode, type TapView } from "./mac-tap";
+import { parseAudioTapCode } from "@helix/conversation-sdk";
 import {
   DEFAULT_TRANSCRIPTION_PROVIDER,
   TRANSCRIPTION_PROVIDERS,
-  isMixedSpeechLanguage,
-  shownSpeechLanguage,
   speechLanguageSettings,
+  spokenLanguages,
   type PluginConfig,
   type ProviderCredentialLoadResult,
   type ProviderCredentialPersistenceResult,
   type SessionFormState,
+  cuesEnabled,
 } from "./config";
 import { icon, mascotMarkup, modeIcon, pixelSvg, pixelText, MASCOT_FRAMES, type IconName, type MascotState } from "./pixel-art";
 import { TAB_DEFINITIONS, defaultTabForHudView, shouldFollowHud, tabFromKey } from "./tabs";
@@ -104,6 +116,9 @@ function splitOutsideParens(text: string): string[] {
 
 export type RehearsalSpeed = 1 | 2 | 4;
 
+/** Setup → Audio source → Mac audio tap fields. The code is held like an API key: masked, saved only with the opt-in. */
+export interface TapFormState { readonly code: string; readonly mode: TapConnectionMode; readonly saveCodeOnPhone: boolean }
+
 export interface CompanionUiActions {
   readonly onConnect: (form: SessionFormState) => Promise<void>;
   readonly onStart: () => Promise<void>;
@@ -128,6 +143,9 @@ export interface CompanionUiActions {
   readonly onVerifyClaim?: (claimId: string) => void | Promise<void>;
   readonly onRehearse?: (scriptId: string, speed: RehearsalSpeed) => void | Promise<void>;
   readonly onStopRehearsal?: () => void | Promise<void>;
+  /** v0.17 Mac audio tap: the pairing code (as typed), connection mode or the save opt-in changed. */
+  readonly onTapSettings?: (settings: TapFormState) => void | Promise<{ readonly ok: boolean; readonly message: string } | void>;
+  readonly onTapReconnect?: () => void;
   /** Notes mode: one to-do list operation from the phone (add / update / complete / remove / move). */
   readonly onTodoEdit?: (op: TodoOp) => void | Promise<unknown>;
   /** Run the copilot lane now (summary/concepts/suggestions refresh). */
@@ -255,8 +273,6 @@ export class CompanionUi {
     this.button("gesture-strip").addEventListener("click", toggleShortcuts);
     for (const action of SHORTCUT_ACTIONS) this.button(`shortcut-${action.itemID}`).addEventListener("click", () => { void this.runAction(() => actions.onShortcut(action.itemID)); });
     this.input("auto-explain-terms").addEventListener("change", () => { void this.runAction(() => actions.onAutoExplainTerms(this.input("auto-explain-terms").checked)); });
-    // v0.16: with mixed languages on, the single speech language is not used.
-    this.input("speech-mixed").addEventListener("change", () => { this.input("locale").disabled = this.input("speech-mixed").checked; });
     this.button("ask-local-button").addEventListener("click", () => { void this.runAction(actions.onAskLocal); });
     this.button("ask-global-button").addEventListener("click", () => { void this.runAction(actions.onAskGlobal); });
     this.button("connect-button").addEventListener("click", () => {
@@ -372,6 +388,18 @@ export class CompanionUi {
     this.button("diagnostics-refresh").addEventListener("click", showDiagnostics);
     this.button("diagnostics-copy").addEventListener("click", () => { showDiagnostics(); void this.copyText(diagnosticsReport(), this.button("diagnostics-copy")); });
     this.button("diagnostics-clear").addEventListener("click", () => { clearDiagnostics(); showDiagnostics(); });
+    // v0.17 Mac audio tap: the code is checked as it is typed (length, characters, checksum) before anything connects.
+    const tapChanged = () => {
+      this.showTapCodeCheck();
+      void Promise.resolve(actions.onTapSettings?.(this.readTapForm())).then(result => {
+        if (result && !result.ok) { const status = this.element("tap-code-status"); status.dataset.state = "error"; status.textContent = result.message; }
+      }).catch(() => undefined);
+    };
+    this.input("tap-code").addEventListener("input", tapChanged);
+    this.select("tap-mode").addEventListener("change", tapChanged);
+    this.input("tap-save-code").addEventListener("change", tapChanged);
+    this.select("mic-source").addEventListener("change", () => this.showTapPanel());
+    this.button("tap-reconnect").addEventListener("click", () => actions.onTapReconnect?.());
     this.input("openai-api-key").addEventListener("change", () => { void testKey(); });
     this.button("rehearse-play").addEventListener("click", () => {
       const scriptId = this.select("rehearsal-script").value;
@@ -582,7 +610,7 @@ export class CompanionUi {
     const status = this.element("session-status");
     status.textContent = snapshot.status;
     status.className = `status status-${snapshot.status}`;
-    this.element("session-status-detail").textContent = statusDetail(snapshot.status, snapshot.error);
+    this.element("session-status-detail").textContent = this.tapSelected ? tapStatusDetail(snapshot.status, snapshot.error) : statusDetail(snapshot.status, snapshot.error);
 
     const connected = ACTIVE.includes(snapshot.status);
     const connecting = ["connecting", "authorizing"].includes(snapshot.status);
@@ -693,6 +721,41 @@ export class CompanionUi {
     notice.className = `field-note provider-key-status${warning ? " is-warning" : ""}`;
   }
 
+  // ---- v0.17 Mac audio tap ----
+  public readTapForm(): TapFormState {
+    return { code: this.input("tap-code").value, mode: this.select("tap-mode").value as TapConnectionMode, saveCodeOnPhone: this.input("tap-save-code").checked };
+  }
+  public writeTapForm(state: TapFormState): void {
+    this.input("tap-code").value = state.code;
+    this.select("tap-mode").value = state.mode;
+    this.input("tap-save-code").checked = state.saveCodeOnPhone;
+    this.showTapCodeCheck(); this.showTapPanel();
+  }
+  /** "Clear saved API keys" also forgets the saved pairing code; the typed one stays for this run. */
+  public clearTapCodeSaving(): void { this.input("tap-save-code").checked = false; }
+  /** Live connection state, the Mac's capture state, and which source the status line names. */
+  public setTapView(view: TapView & { selected: boolean; listening: boolean }): void {
+    this.tapSelected = view.selected;
+    const state = tapStateText(view, view.listening), line = this.element("tap-state");
+    line.dataset.state = state.tone; line.textContent = state.text;
+    const capture = view.state === "streaming" && !view.paused ? tapCaptureText(view.capture) : undefined, captureLine = this.element("tap-capture");
+    captureLine.hidden = !capture; captureLine.textContent = capture ?? "";
+    captureLine.classList.toggle("is-warning", view.capture?.systemAudio === "unavailable" || view.capture?.microphone === "unavailable");
+    this.button("tap-reconnect").disabled = !view.listening || !view.codeOk;
+    this.showTapPanel();
+    if (this.lastSnapshot) this.element("session-status-detail").textContent = view.selected ? tapStatusDetail(this.lastSnapshot.status, this.lastSnapshot.error) : statusDetail(this.lastSnapshot.status, this.lastSnapshot.error);
+  }
+  private tapSelected = false;
+  private showTapPanel(): void { this.element("tap-panel").hidden = this.select("mic-source").value !== MAC_TAP_SOURCE; }
+  private showTapCodeCheck(): void {
+    const typed = this.input("tap-code").value.trim(), status = this.element("tap-code-status");
+    if (!typed) { status.dataset.state = "idle"; status.textContent = ""; return; }
+    const parsed = parseAudioTapCode(typed);
+    status.dataset.state = parsed.ok ? "ok" : "error";
+    status.textContent = parsed.ok ? "The code checks out." : parsed.message;
+  }
+  // ---- end Mac audio tap ----
+
   public readForm(): SessionFormState {
     return {
       gatewayUrl: "",
@@ -711,8 +774,12 @@ export class CompanionUi {
       ...this.sessionIdentity,
       model: this.selectedAnswerModel(),
       instructions: this.textarea("instructions").value.trim(),
-      // Mixed on stores "auto" and keeps the language in the (disabled) field for when it is turned off again.
-      ...speechLanguageSettings(this.input("speech-mixed").checked, this.input("locale").value),
+      // v0.16.1: the ticked spoken languages (none ticked = no language hint) and the recognition options.
+      ...speechLanguageSettings(this.checkedSpeechLanguages()),
+      speechAccuracy: cleanTranscriptionAccuracy(this.select("speech-accuracy").value),
+      speechNoiseReduction: cleanTranscriptionNoiseReduction(this.select("speech-noise").value),
+      speechKeywords: this.input("speech-keywords").checked,
+      speechSilenceGate: this.input("speech-silence-gate").checked,
       maxResponseSentences: Number.parseInt(this.input("sentence-limit").value, 10),
       conversationMode: this.select("conversation-mode").value as SessionFormState["conversationMode"],
       responseStrategy: this.select("response-strategy").value as SessionFormState["responseStrategy"],
@@ -735,6 +802,8 @@ export class CompanionUi {
       copilotWebGrounding: this.input("copilot-web-grounding").checked,
       copilotClaims: this.input("copilot-claims").checked,
       copilotPeople: this.input("copilot-people").checked,
+      copilotCues: this.input("copilot-cues").checked,
+      cueModel: this.select("cue-model").value || modelForProvider(this.select("answer-provider").value, undefined, "answer"),
     };
   }
 
@@ -772,7 +841,7 @@ export class CompanionUi {
     // The OpenAI model list says nothing about another provider's models.
     if ((this.select("answer-model").dataset.family ?? "openai") !== "openai") return;
     const ids = new Set(accessible);
-    for (const id of ["answer-model", "copilot-model"]) {
+    for (const id of ["answer-model", "copilot-model", "cue-model"]) {
       for (const option of this.select(id).options) {
         if (!option.value || option.value === CUSTOM_MODEL) continue;
         const base = option.dataset.label ?? option.textContent ?? option.value;
@@ -816,14 +885,19 @@ export class CompanionUi {
     // Provider first: it decides which models the two pickers offer.
     this.select("answer-provider").value = config.answerProvider;
     if (this.select("answer-provider").value !== config.answerProvider) this.select("answer-provider").value = "openai-responses";
-    this.syncProviderModels(config.model, config.copilotModel);
+    this.syncProviderModels(config.model, config.copilotModel, config.cueModel);
     this.select("answer-length").value = answerLengthProfile(config.answerLength).id;
     this.input("news-search").checked = config.newsSearch !== false;
     this.textarea("instructions").value = config.instructions;
-    const speech = speechLanguageFields(config);
-    this.input("speech-mixed").checked = speech.mixed;
-    this.input("locale").value = speech.language;
-    this.input("locale").disabled = speech.mixed;
+    const spoken = spokenLanguages(config);
+    // A language kept from an older setting that the list does not offer gets its own switch, so it is not lost.
+    const list = this.element("speech-languages");
+    for (const tag of spoken) if (!this.speechLanguageInput(tag)) list.insertAdjacentHTML("beforeend", speechLanguageToggle(tag));
+    for (const input of list.querySelectorAll<HTMLInputElement>("input[data-speech-language]")) input.checked = spoken.includes(input.dataset.speechLanguage ?? "");
+    this.select("speech-accuracy").value = cleanTranscriptionAccuracy(config.speechAccuracy);
+    this.select("speech-noise").value = cleanTranscriptionNoiseReduction(config.speechNoiseReduction);
+    this.input("speech-keywords").checked = config.speechKeywords !== false;
+    this.input("speech-silence-gate").checked = config.speechSilenceGate !== false;
     this.input("sentence-limit").value = String(config.maxResponseSentences);
     // The saved mode is shown as itself whenever the picker offers it (Candidate is `interviewee`);
     // only an id with no option (the legacy `office-discussion` name of Meeting) falls back to Meeting.
@@ -844,6 +918,7 @@ export class CompanionUi {
     this.input("copilot-web-grounding").checked = config.copilotWebGrounding;
     this.input("copilot-claims").checked = config.copilotClaims !== false;
     this.input("copilot-people").checked = config.copilotPeople !== false;
+    this.input("copilot-cues").checked = cuesEnabled(config);
   }
 
   private selectedAnswerModel(): string {
@@ -856,14 +931,15 @@ export class CompanionUi {
    * Shows the selected answer provider's models in the answer and copilot pickers. A selection that
    * belongs to another provider is replaced by this provider's default; custom ids are kept.
    */
-  private syncProviderModels(model?: string, copilotModel?: string): void {
+  private syncProviderModels(model?: string, copilotModel?: string, cueModel?: string): void {
     const providerId = this.select("answer-provider").value, provider = answerProviderInfo(providerId);
     const family = !provider || provider.api === "openai" ? "openai" : provider.id;
-    const answer = this.select("answer-model"), copilot = this.select("copilot-model");
-    const wantedModel = model ?? this.selectedAnswerModel(), wantedCopilot = copilotModel ?? copilot.value;
+    const answer = this.select("answer-model"), copilot = this.select("copilot-model"), cue = this.select("cue-model");
+    const wantedModel = model ?? this.selectedAnswerModel(), wantedCopilot = copilotModel ?? copilot.value, wantedCue = cueModel ?? cue.value;
     if ((answer.dataset.family ?? "openai") !== family) {
       answer.innerHTML = providerModelOptionsMarkup(providerId, "answer");
       copilot.innerHTML = providerModelOptionsMarkup(providerId, "copilot");
+      cue.innerHTML = cueModelOptionsMarkup(providerId);
     }
     answer.dataset.family = copilot.dataset.family = family;
     const selected = modelForProvider(providerId, wantedModel, "answer");
@@ -877,6 +953,13 @@ export class CompanionUi {
       copilot.append(option);
     }
     copilot.value = selectedCopilot;
+    // The cue model is one of the provider's answer models (it writes the web-grounded cues).
+    const selectedCue = modelForProvider(providerId, wantedCue, "answer");
+    if (![...cue.options].some(option => option.value === selectedCue)) {
+      const option = document.createElement("option"); option.value = selectedCue; option.textContent = `${selectedCue} (saved)`;
+      cue.append(option);
+    }
+    cue.value = selectedCue;
   }
 
   private syncCustomModel(focus: boolean): void {
@@ -921,15 +1004,32 @@ export class CompanionUi {
     const search = searchAvailability(providerId, has);
     const searchNote = this.element("search-provider-note");
     searchNote.textContent = search.message; searchNote.classList.toggle("is-warning", !search.available);
+    // Live cues: who searches for and writes the sourced cards with this cue model, or that none will be sourced.
+    const cueNote = this.element("cue-model-note"), cuesOn = this.input("copilot-cues").checked;
+    const grounding = cueGrounding(providerId, this.select("cue-model").value, has, { copilotModel: this.select("copilot-model").value, webGrounding: this.input("copilot-web-grounding").checked });
+    cueNote.textContent = cuesOn ? grounding.message : ""; cueNote.hidden = !cuesOn;
+    cueNote.classList.toggle("is-warning", cuesOn && !grounding.grounded);
     const limits = providerLimitations(providerId, has), providerNote = this.element("answer-provider-note");
     providerNote.textContent = limits.join(" "); providerNote.hidden = limits.length === 0;
     this.element("answer-length-note").textContent = answerLengthProfile(this.select("answer-length").value).blurb;
     const stt = transcriptionCatalog().find(item => item.profileId === this.select("transcription-provider").value);
     this.element("transcription-note").textContent = stt ? transcriptionNote(stt) : "";
     this.element("transcription-note").classList.toggle("is-warning", Boolean(stt?.deprecated));
+    const speech = speechSetupNotes(this.checkedSpeechLanguages(), this.select("transcription-provider").value, this.select("speech-accuracy").value);
+    this.element("speech-languages-note").textContent = speech.languages;
+    this.element("speech-languages-note").classList.toggle("is-warning", speech.single);
+    this.element("speech-accuracy-note").textContent = speech.accuracy;
   }
 
   private hasKey(id: string): boolean { return this.input(id).value.trim().length > 0; }
+
+  private speechLanguageInput(tag: string): HTMLInputElement | null {
+    return [...this.element("speech-languages").querySelectorAll<HTMLInputElement>("input[data-speech-language]")].find(input => input.dataset.speechLanguage === tag) ?? null;
+  }
+  /** The ticked spoken languages, in list order. */
+  private checkedSpeechLanguages(): string[] {
+    return cleanSpeechLanguages([...this.element("speech-languages").querySelectorAll<HTMLInputElement>("input[data-speech-language]")].filter(input => input.checked).map(input => input.dataset.speechLanguage ?? ""));
+  }
 
   private openKeys(): void {
     this.selectTab("setup");
@@ -980,7 +1080,7 @@ export class CompanionUi {
     const strip = this.element("peek");
     strip.dataset.tab = peek.tab;
     strip.dataset.kind = peek.kind;
-    const iconName: IconName = { concept: "bulb", conflict: "warning", ask: "magnifier", verification: "shield", suggestion: "question" }[peek.kind] as IconName;
+    const iconName: IconName = { concept: "bulb", conflict: "warning", ask: "magnifier", verification: "shield", suggestion: "question", cue: "bulb" }[peek.kind] as IconName;
     this.element("peek-icon").innerHTML = icon(iconName);
     this.element("peek-title").textContent = peek.title;
     this.element("peek-text").textContent = peek.text;
@@ -1312,7 +1412,7 @@ export class CompanionUi {
   }
 
   private renderQa(snapshot: PresentationSnapshot, connected: boolean): Node[] {
-    const nodes: Node[] = [];
+    const nodes: Node[] = [...this.renderCues(snapshot)];
     // Suggestions, headed for what they are: "Say next" for lines to read aloud (v0.16), else for the mode:
     // "Ask them", "Probes to ask" (Interviewer), or the "They may ask" / "Ask them" groups of Candidate mode.
     // Asked or said ones stay struck out until the SDK drops them.
@@ -1359,6 +1459,8 @@ export class CompanionUi {
       nodes.push(list);
     }
     // v0.8 kind "implicit": information needs inside statements.
+    // Live cues supersede the lookups: the section stays only while it has something to show.
+    if (snapshot.cuesEnabled && !snapshot.asks.length) return nodes;
     nodes.push(el("h3", "section-label", "Heard in conversation"));
     if (!snapshot.asks.length) {
       nodes.push(el("p", "field-note", "When someone mentions something to look up or decide (a lead time, a price, a design choice), Helix picks it up here."));
@@ -1380,6 +1482,35 @@ export class CompanionUi {
       if (ask.status === "done" && ask.answer) {
         const actions = el("div", "card-actions"); actions.append(verifyButton(`${ask.topic}: ${ask.answer}`, ask.id, "answer")); card.append(actions);
       }
+      list.append(card);
+    }
+    nodes.push(list);
+    return nodes;
+  }
+
+  /** v0.17 live cues, newest first: what the glasses were offered (they show only the best few). */
+  private renderCues(snapshot: PresentationSnapshot): Node[] {
+    const cues = snapshot.cues ?? [];
+    if (!cues.length && !snapshot.cuesEnabled) return [];
+    const nodes: Node[] = [el("h3", "section-label", "Cues")];
+    if (!cues.length) {
+      nodes.push(el("p", "field-note", "Corrections, quick sums and sourced facts about what was just said appear here. The most useful ones pop up on the glasses."));
+      return nodes;
+    }
+    const list = el("ol", "card-list cue-list");
+    for (const cue of [...cues].reverse()) {
+      const card = el("li", `card ask-card cue-card cue-${cue.type}`);
+      card.dataset.id = cue.id;
+      const head = el("div", "card-head");
+      head.append(el("span", "status-pill cue-tag", CUE_TAG[cue.type] ?? "CUE"), el("h3", "card-title", cue.title));
+      card.append(head);
+      if (cue.body) card.append(el("p", "card-body", cue.body));
+      if (cue.trigger?.trim()) card.append(el("p", "ask-kind", `${cue.speaker?.trim() ? `${cue.speaker.trim()}: ` : ""}“${cue.trigger.trim()}”`));
+      const sources = sourceList(cue.sources ?? []);
+      if (sources) card.append(sources);
+      const spoken = Number.isFinite(cue.spokenAt) ? new Date(cue.spokenAt) : undefined;
+      const latency = Number.isFinite(cue.latencyMs) ? `${(Math.max(0, cue.latencyMs) / 1000).toFixed(1)} s` : "";
+      card.append(el("p", "panel-meta cue-meta", [spoken && !Number.isNaN(spoken.getTime()) ? formatClock(spoken.toISOString()) : "", cue.grounded === "web" ? "web search" : "model knowledge", cue.model, latency].filter(Boolean).join(" · ")));
       list.append(card);
     }
     nodes.push(list);
@@ -1525,6 +1656,7 @@ export function transcriptionCatalog(): TranscriptionModelInfo[] {
 export function transcriptionNote(item: TranscriptionModelInfo): string {
   const parts = [item.model];
   if (item.profileId === "openai-realtime") parts.push("streaming · lowest latency");
+  if (item.profileId === "soniox" && !/stream/i.test(item.label)) parts.push("streaming · mixed languages");
   parts.push(item.pricePerMinute === undefined ? "price n/a" : `$${item.pricePerMinute}/min`);
   if (item.deprecated) parts.push(item.deprecated);
   return parts.join(" · ");
@@ -1561,6 +1693,15 @@ export function providerModelOptionsMarkup(providerId: string, kind: "answer" | 
 function directProviderOptionsMarkup(): string {
   return `<optgroup label="Direct providers · Chat Completions">${ANSWER_PROVIDER_CATALOG.filter(provider => provider.api === "chat")
     .map(provider => `<option value="${escapeHtml(provider.id)}">${escapeHtml(provider.title)}</option>`).join("")}</optgroup>`;
+}
+
+/**
+ * Cue model picker: the provider's answer models (no custom id). A model that cannot itself search the web
+ * (model catalog / provider registry) says so in its label; the note under the picker says what then happens.
+ */
+export function cueModelOptionsMarkup(providerId = "openai-responses"): string {
+  const fallback = modelForProvider(providerId, undefined, "answer");
+  return providerModels(providerId).map(model => `<option value="${escapeHtml(model.id)}">${escapeHtml(model.label)}${model.id === fallback ? " · default" : ""}${cueModelCanSearch(providerId, model.id) ? "" : " · no web search"}</option>`).join("");
 }
 
 function copilotModelOptionsMarkup(): string {
@@ -1754,6 +1895,10 @@ export function companionMarkup(rehearsalScripts: readonly RehearsalScriptOption
               <label for="copilot-model">Copilot model (summary, concepts, lookups)
                 <select id="copilot-model">${copilotModelOptionsMarkup()}</select>
               </label>
+              <label for="cue-model">Cue model (web-grounded live cues)
+                <select id="cue-model">${cueModelOptionsMarkup()}</select>
+              </label>
+              <p id="cue-model-note" class="field-note" role="status"></p>
               <label for="answer-provider">Answer provider
                 <select id="answer-provider">
                   <option value="openai-responses">OpenAI Responses</option>
@@ -1774,6 +1919,7 @@ export function companionMarkup(rehearsalScripts: readonly RehearsalScriptOption
               </div>
               <fieldset class="toggle-group">
                 <legend>Background features</legend>
+                ${toggle("copilot-cues", "Live cues", "Short corrections, sums and sourced facts about what was just said pop up on the glasses, in place of the concept and lookup pop-ups")}
                 ${toggle("copilot-summarize", "Rolling summary")}
                 ${toggle("copilot-concepts", "Concept cards")}
                 ${toggle("copilot-conflicts", "Flag conflicting statements")}
@@ -1883,10 +2029,58 @@ export function companionMarkup(rehearsalScripts: readonly RehearsalScriptOption
                 <textarea id="instructions" rows="4" maxlength="8000"></textarea>
               </label>
               <div class="field-grid prompt-grid">
-                <label for="locale">Speech language<input id="locale" type="text" autocapitalize="none" autocomplete="off" spellcheck="false" placeholder="en" /></label>
                 <label for="sentence-limit">Max answer sentences<input id="sentence-limit" type="number" min="1" max="10" inputmode="numeric" /></label>
               </div>
-              ${toggle("speech-mixed", "Mixed languages (do not assume English)", "Speech recognition follows whatever is spoken instead of the one language above. Use it when people switch languages.")}
+            </section>
+
+            <section class="config-group" aria-labelledby="audio-source-title" data-no-persist>
+              <div class="config-group-heading"><h3 id="audio-source-title">Audio source</h3><p>Where Helix listens. The glasses microphone is the default.</p></div>
+              <label for="mic-source">Microphone
+                <select id="mic-source" data-no-persist>
+                  <option value="glasses">Glasses (default)</option><option value="phone">Phone (untested on hardware)</option><option value="${MAC_TAP_SOURCE}">Mac audio tap (untested on a phone)</option>
+                </select>
+              </label>
+              <p class="field-note">Phone listens with this phone's microphone instead of the glasses. It has not been tested on real hardware, needs the Even app's phone-microphone permission, and cannot tell who is speaking. Use it as a fallback, or to see whether a freeze follows the glasses audio.</p>
+              <div id="tap-panel" class="tap-panel" hidden>
+                <p class="field-note">Mac audio tap is for calls you take on a Mac with headphones, where the glasses hear neither side. A helper on the Mac sends the call audio (the other party) and the Mac microphone (you) to this phone over the local network, encrypted with the pairing code. The glasses microphone stays off. On the Mac, in the Helix folder, run "npm run tap" and type the code it prints here. The Mac captures only while Helix is listening. For tap audio the far-field noise reduction below is replaced by near-field; Off stays off. Not tested on a phone yet: the Even app may refuse this kind of local connection (docs/AUDIO_TAP.md).</p>
+                <label for="tap-code">Pairing code from the Mac helper
+                  <input id="tap-code" type="password" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="80" placeholder="six groups of five characters" />
+                </label>
+                <p id="tap-code-status" class="field-note key-test-status" role="status" aria-live="polite" data-state="idle"></p>
+                <label for="tap-mode">How the Mac reaches this phone
+                  <select id="tap-mode">
+                    <option value="auto">Try both (default)</option><option value="wifi">Same Wi-Fi (helix-tap.local)</option><option value="hotspot">Mac on this iPhone's Personal Hotspot (Wi-Fi or USB)</option>
+                  </select>
+                </label>
+                <label class="toggle" for="tap-save-code"><input id="tap-save-code" type="checkbox" /><span>Save the pairing code on this phone<small>Uses Even App plugin local storage, like saved API keys; not Keychain or encrypted storage. Off: the code is kept in memory until Helix closes.</small></span></label>
+                <div class="key-test-row">
+                  <button id="tap-reconnect" class="button button-secondary button-small" type="button">Reconnect</button>
+                  <p id="tap-state" class="field-note key-test-status" role="status" aria-live="polite" data-state="idle">Enter the pairing code shown by the Mac helper.</p>
+                </div>
+                <p id="tap-capture" class="field-note" role="status" aria-live="polite" hidden></p>
+              </div>
+            </section>
+            <section class="config-group" aria-labelledby="speech-title">
+              <div class="config-group-heading"><h3 id="speech-title">Speech recognition</h3><p>Tell the recogniser what to expect. A change takes effect at the next Connect; during a conversation, at the next quiet moment.</p></div>
+              <fieldset id="speech-languages" class="toggle-group speech-languages">
+                <legend>Languages spoken in your conversations</legend>
+                ${SPEECH_LANGUAGES.filter(item => item.listed).map(item => speechLanguageToggle(item.tag)).join("")}
+              </fieldset>
+              <p id="speech-languages-note" class="field-note"></p>
+              <label for="speech-accuracy">Accuracy
+                <select id="speech-accuracy">
+                  ${TRANSCRIPTION_ACCURACIES.map(id => `<option value="${id}">${SPEECH_ACCURACY_LABELS[id]}</option>`).join("")}
+                </select>
+              </label>
+              <p id="speech-accuracy-note" class="field-note"></p>
+              <label for="speech-noise">Noise reduction
+                <select id="speech-noise">
+                  <option value="far_field">Far-field (glasses in a room)</option><option value="near_field">Near-field (microphone close to the mouth)</option><option value="off">Off</option>
+                </select>
+              </label>
+              <p class="field-note">OpenAI cleans the audio before recognising it. Far-field is its setting for microphones away from the speaker. Try Off if a distant or quiet speaker goes missing. OpenAI Realtime transcription only.</p>
+              ${toggle("speech-keywords", "Spelling hints from People and this conversation", "Names from the People tab and terms explained in the current conversation are sent to OpenAI with the audio as hints for spelling names. At most 40 short terms. OpenAI Realtime transcription only.")}
+              ${toggle("speech-silence-gate", "Pause the audio upload during silence", "On (default): nothing is sent while nobody speaks, which saves data and battery. Turn off to send everything if the start of a sentence or a quiet speaker goes missing. OpenAI Realtime transcription only.")}
             </section>
 
             <section class="config-group" aria-labelledby="diagnostics-title" data-no-persist>
@@ -1903,12 +2097,6 @@ export function companionMarkup(rehearsalScripts: readonly RehearsalScriptOption
                 </select>
               </label>
               <p class="field-note">A longer pause puts less load on the glasses link; captions on the glasses update more slowly. Try it if Helix freezes.</p>
-              <label for="mic-source">Microphone
-                <select id="mic-source" data-no-persist>
-                  <option value="glasses">Glasses (default)</option><option value="phone">Phone (untested on hardware)</option>
-                </select>
-              </label>
-              <p class="field-note">Phone listens with this phone's microphone instead of the glasses. It has not been tested on real hardware, needs the Even app's phone-microphone permission, and cannot tell who is speaking. Use it as a fallback, or to see whether a freeze follows the glasses audio.</p>
               <label class="toggle" for="sdk-audio-log"><input id="sdk-audio-log" type="checkbox" data-no-persist /><span>Let the Even SDK log every audio frame<small>Off by default: the SDK writes each microphone frame to the console, which the Even app forwards to the phone. Turn on only to compare; the log lines "mic" and "mic-sdk" show the cost.</small></span></label>
               <p id="diagnostics-last-exit" class="diagnostics-last-exit" hidden></p>
               <div id="diagnostics-log" class="diagnostics-log" role="log" hidden></div>
@@ -2148,13 +2336,40 @@ export function withSaidLines(snapshot: PresentationSnapshot, said: ReadonlyMap<
   return { ...snapshot, suggestions: snapshot.suggestions.map(item => !item.askedAt && said.has(item.id) ? { ...item, askedAt: said.get(item.id)! } : item) };
 }
 
+/** v0.16.1 Setup "Accuracy" option labels. */
+export const SPEECH_ACCURACY_LABELS: Readonly<Record<typeof TRANSCRIPTION_ACCURACIES[number], string>> = { fast: "Fast (words soonest)", balanced: "Balanced", accurate: "Accurate (words later)" };
+function speechLanguageToggle(tag: string): string {
+  const id = `speech-language-${tag.toLowerCase().replace(/[^a-z0-9]/gu, "-")}`;
+  return `<label class="toggle" for="${id}"><input id="${id}" type="checkbox" data-speech-language="${escapeHtml(tag)}" /><span>${escapeHtml(speechLanguageLabel(tag))}</span></label>`;
+}
 /**
- * v0.16 Setup "Speech language": the saved `locale` as the two controls. `mixed` = the "Mixed languages"
- * switch (locale "auto": speech recognition is not pinned to one language); `language` = the language field,
- * which keeps the language set before the switch was turned on.
+ * v0.16.1 Setup "Speech recognition": the notes under the language list and the accuracy choice, for the
+ * ticked languages and the selected transcription. They say what is sent and what is not known; `single`
+ * marks the one case that loses speech (one language ticked, so anything else is not expected).
  */
-export function speechLanguageFields(config: Pick<PluginConfig, "locale" | "speechLanguage">): { readonly mixed: boolean; readonly language: string } {
-  return { mixed: isMixedSpeechLanguage(config), language: shownSpeechLanguage(config) };
+export function speechSetupNotes(languages: readonly string[], provider: string, accuracy: string): { readonly languages: string; readonly single: boolean; readonly accuracy: string } {
+  const tags = cleanSpeechLanguages(languages), names = tags.map(speechLanguageLabel);
+  const joined = names.length <= 1 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)!}`;
+  const expects = tags.length === 0 ? "No language is ticked: recognition gets no hint and follows whatever is spoken. Ticking the languages you speak usually helps."
+    : tags.length === 1 ? `Recognition expects ${joined} only. Speech in any other language may be written wrongly or left out. Tick every language spoken in your conversations.`
+    : `Recognition expects ${joined}, including switches inside a sentence.`;
+  const how = provider === "openai-realtime" ? ""
+    : provider === "openai-transcribe" ? " GPT Transcribe takes no language setting: it detects the language of each segment itself."
+    : provider === "deepgram" ? " Deepgram is asked for English alone, or for its multilingual mode in every other case; whether that mode covers each ticked language has not been checked."
+    : provider === "soniox" ? (tags.length ? " Sent to Soniox as language hints; it still writes other languages it hears." : " Soniox identifies the language itself.")
+    : tags.length === 1 ? "" : " This model takes one language at most, so it detects the language of each segment itself.";
+  const level = cleanTranscriptionAccuracy(accuracy), delay = transcriptionDelay(level);
+  const effect = level === "fast" ? `Words appear soonest (delay "${delay}", as in earlier versions).`
+    : `The model waits longer before it writes words (delay "${delay}"). OpenAI says a higher delay can improve accuracy at the cost of latency; how much of either on the glasses has not been measured.`;
+  if (provider === "soniox") {
+    const wait = level === "accurate" ? "2" : level === "balanced" ? "1.2" : "0.8";
+    return { languages: expects + how, single: tags.length === 1,
+      accuracy: `Soniox writes words as they are spoken at every setting. This choice sets how long a pause ends a sentence: up to ${wait} s here. A longer wait splits sentences less often; answers and cues start that much later.` };
+  }
+  const scope = provider === "openai-realtime"
+    ? " If OpenAI rejects the setting, Helix drops it, keeps transcribing and notes it in Diagnostics. For text only after each finished sentence, choose GPT Transcribe under Transcription."
+    : " Has no effect with the selected transcription: it applies to OpenAI Realtime only.";
+  return { languages: expects + how, single: tags.length === 1, accuracy: effect + scope };
 }
 
 export function retrievalNote(meta: AnswerMeta | undefined): string | undefined {
@@ -2213,7 +2428,7 @@ export function panelSignature(tab: CompanionTab, snapshot: PresentationSnapshot
       return JSON.stringify([snapshot.concepts, snapshot.concepts.map(concept => !!concept.transcriptId && !!ids?.has(concept.transcriptId))]);
     }
     case "summary": return JSON.stringify([snapshot.summary ?? null, snapshot.notebook?.todos, snapshot.notebook?.notes, snapshot.glasses.mode, connected]);
-    case "qa": return JSON.stringify([snapshot.suggestions, snapshot.asks, connected, modeProfile(snapshot.glasses.mode).id,
+    case "qa": return JSON.stringify([snapshot.suggestions, snapshot.asks, connected, snapshot.cues ?? [], snapshot.cuesEnabled === true, modeProfile(snapshot.glasses.mode).id,
       snapshot.feed.filter(item => item.kind === "question").map(item => [item.id, item.questionKind, item.body])]);
     case "checks": return JSON.stringify([snapshotClaims(snapshot), (snapshot as PresentationSnapshot & { verifying?: readonly string[] }).verifying ?? [], snapshot.conflicts, snapshot.verifications, snapshot.factChecks]);
     default: return "";
@@ -2283,6 +2498,11 @@ export function feedItemSignature(item: FeedItem, meta?: AnswerMeta): string {
     item.memorySources ? stableJson(item.memorySources) : "[]",
     meta ? stableJson(meta) : "",
   ].join("\u001f");
+}
+
+/** Status line while the Mac audio tap is the audio source: the same copy, except that it names what Helix listens through. */
+export function tapStatusDetail(status: string, error?: string): string {
+  return !error && status === "listening" ? "Listening through the Mac audio tap" : statusDetail(status, error);
 }
 
 export function statusDetail(status: string, error?: string): string {

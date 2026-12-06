@@ -479,7 +479,7 @@ describe("speech language auto (mixed languages)", () => {
       }
       expect(sent[0]).toMatchObject({ language_hints: ["ko"] });
       expect("language_hints" in sent[1]!).toBe(false);
-      expect(sent[1]).toMatchObject({ model: "stt-rt-v5" });
+      expect(sent[1]).toMatchObject({ model: "stt-rt-v6" });
     } finally { vi.unstubAllGlobals(); }
   });
   it("a session with locale auto starts and passes it to realtime transcription unpinned", async () => {

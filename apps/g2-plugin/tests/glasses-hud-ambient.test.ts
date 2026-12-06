@@ -6,7 +6,7 @@ import type { GatewayEvent } from "@helix/conversation-sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { G2ConversationController, type G2BridgePort } from "../src/controller";
 import {
-  AMBIENT_IDLE_MS, AMBIENT_LINES, AMBIENT_LINE_WIDTH, DEFAULT_GLASSES_DISPLAY, GlassesHud, hudTextWidth, resolveGlassesDisplay,
+  AMBIENT_IDLE_MS, AMBIENT_LINES, AMBIENT_LINE_WIDTH, CUE_GAP_MS, DEFAULT_GLASSES_DISPLAY, GlassesHud, hudTextWidth, resolveGlassesDisplay,
 } from "../src/glasses-hud";
 import { glassesMirrorModel } from "../src/glasses-mirror";
 import type { GlassesRenderBridge } from "../src/glasses-renderer";
@@ -270,6 +270,9 @@ describe("ambient glasses display", () => {
     expect(hud.handleGesture("click")).toEqual({ type: "handled" }); // tap closes a cue
     expect(blank(hud.frame.body)).toBe(true);
     presentation.applyConcept({ id: "c1", term: "NVMe", explanation: LONG.repeat(12), createdAt: at, origin: "copilot" });
+    // v0.17 pacing: the next pop-up waits out the quiet gap after the one that just closed.
+    expect(blank(hud.frame.body)).toBe(true);
+    await vi.advanceTimersByTimeAsync(CUE_GAP_MS);
     expect(pop(hud)[0]).toMatch(/^NVMe — Jetson Orin modules/u);
     expect(footer(hud)).toBe("1/3 · swipe ↓ more"); // long cues page as well (at most 3 pages)
     // A full nine-line page stays for its reading time (about 25 s), not the 10 s of a small page (v0.16 fix).

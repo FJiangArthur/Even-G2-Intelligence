@@ -2,6 +2,8 @@
 
 Goal: show that a whole conversation (an interview, a technical discussion, a regular meeting) runs through the Helix pipeline to the end. That means every detected question gets an answer, the copilot lane produces a summary, concepts, conflicts and asks, and nothing hangs or fails.
 
+Live cues (when an insight appears relative to the words that triggered it, and whether it was worth showing) are measured separately, by replaying a reference record: see [CUES.md](CUES.md).
+
 There are three layers:
 
 | Layer | Where | Network | Proves |
@@ -254,7 +256,7 @@ It does not prove:
 
 - The quality of a real model's lines. The fake provider's suggestion is a canned sentence ("What is the next concrete step and who owns it?") and its answer a template. Whether a real model offers a line worth saying about presence, stays quiet about the transcript, or follows Chinese and Korean speech is only seen in a billed live run with your key.
 - That a real model obeys the speech-recognition rule. The test shows the rule is in the request, not that the reply follows it. The fake never writes "transcript", "cuts off" or "clarify", so their absence from its output says nothing.
-- Speech recognition. The garbled and mixed-language lines are typed in; no audio is recognised. The "Mixed languages" speech setting is not exercised by this script.
+- Speech recognition. The garbled and mixed-language lines are typed in; no audio is recognised. The spoken-language list in Setup → Speech recognition (v0.16.1; the "Mixed languages" switch before that) is not exercised by this script.
 - Speaker tags on the glasses. The run tags every line; whether a real G2 session tags the podcast as `other` and the wearer as `self` is a device check. Untagged, the guard does not apply and the questions are answered.
 - The glasses pop-up layout for a line to say.
 - Phrasing the on-device detector gets wrong. While writing the script, three statements were answered as questions within a minute of a wearer turn: "Today I want to stay with one simple idea, which is being present, and what it takes…", "When attention rests in the senses, the stream of thinking slows down on its own." and "Do only that, and see what changes." So was "You might be wondering, is this just zoning out?" (the comma splits off the question). The script was reworded around them; the detector was not changed.

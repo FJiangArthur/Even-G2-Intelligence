@@ -2,6 +2,121 @@
 
 Newest first. Entries are engineering notes written at release time; measurements name the harness they came from.
 
+## v0.17.1 — Soniox live transcription
+
+Soniox was already selectable, but one finished segment at a time: record until a pause, open a socket, replay the segment at real-time pace, wait. Text arrived a whole segment late. Choosing **Soniox** under Transcription now opens one stream for the conversation. **Proven with fake sockets only: no Soniox key, phone or glasses was used.**
+
+- `soniox-live.ts` (`SonioxLiveTranscriber`): audio is sent as it is captured; tentative words are shown within the model's own latency and Soniox's endpoint detection (`<end>`) closes each segment. Words already heard are kept when a stream drops.
+- Model `stt-rt-v6`. `stt-rt-v5`, which every earlier version asked for, is removed by Soniox on 15 December 2026.
+- The key is sent in the WebSocket subprotocol list (`soniox-api-key`), to Soniox only. `api_key` inside the config message is deprecated by Soniox and refused from 15 January 2027; no message carries the key now.
+- Mixed languages: the ticked languages go as `language_hints` (hints, not a restriction), language identification is on, and spelling hints go as `context.terms` (100 terms at most).
+- Accuracy sets the longest pause that ends a sentence: Fast 0.8 s, Balanced 1.2 s, Accurate 2 s. Helix also asks Soniox to close a segment after a finished sentence and a short pause, after 25 s, and on a manual commit.
+- Silence: the uplink pauses after 3 s with no words (same levels as OpenAI Realtime, 0.8 s of held audio sent first on resume). A keepalive holds the stream; after 45 s without audio it is ended and reopened on the next sound, because Soniox bills the open stream.
+- Failures: a rejected key, an empty balance or an unavailable model stops the session with its own message; anything else reconnects (five tries).
+- Usage records count every second sent, attached to the segment that follows. Idle keepalive time is billed by Soniox and not counted here. No price is shown: none was verified.
+- Diagnostics `stt` lines report Soniox's hints, term count, reconnects and gate levels.
+
+Not done: Soniox speaker diarization (speaker labels still come from the microphone or the Mac tap), and noise reduction (Soniox has no such setting).
+
+## v0.17.0 — live cues and Mac audio tap
+
+Two features that were written against 0.13.2 and never released, ported onto 0.16.1. It is a port by meaning, not a patch: where 0.14 to 0.16.1 already solved the same problem, their solution was kept. **Nothing here was run against a live model, on a phone, in the Even Realities app or on glasses.** No provider key and no hardware were available. Evidence: `npm run check` (conversation-sdk 916 tests, gateway 104, g2-plugin 710 and 1 skipped, mac-tap 19; before the port 802 / 104 / 651 and 1 skipped), `node --test scripts/lib/` (22), and the replay evaluator's dry run with a fake provider (`node scripts/cue-replay.mjs scripts/fixtures/gold-mini-en.json --dry-run`). The plugin tests drive the controller against the SDK's real tap server over an in-memory socket with synthetic audio. Design notes: `docs/CUES.md`, `docs/AUDIO_TAP.md`, `apps/mac-tap/README.md`.
+
+**Live cues**
+- A cue (`CopilotCue`, `cues.ts`) is a card whose title states a finding and whose one or two sentences bring one fact to bear on what was just said. Eight types, in priority order: correct, math, counter, answer, background, caveat, support, define. No advice, no questions to the wearer, no restating the speech, no mention of the transcript or the search; model output that breaks those rules is rejected in code.
+- Two stages. Candidates are one section of the existing copilot JSON pass (one schema, no second detect call). A candidate the model can state firmly is shown at once; one that needs a current or sourced fact goes to a web-grounded writer (two at a time, highest priority first) and is shown only with sources the search really returned.
+- Timing. With cues on, a pass starts 1.2 s after the latest substantive line (4 s at most) and at least 3 s after the previous one, and not for filler-only speech. A candidate not started within 20 s or not delivered within 60 s of its words is dropped. The existing failure back-off (the gap doubles after a failed pass, two retries of a bad reply) is kept.
+- Settings: "Live cues" and "Cue model" (default: the answer model) in Setup. On by mode preset in Meeting, Technical, Interviewer, Negotiation and Learning; off in Partner, Social, Quiet, Notes and Candidate. A config saved by 0.16.1 has no switch, so the mode preset decides: **an upgrade turns cues on in those five modes.** The picker marks models that cannot search the web, and a note says who will search, or that cues will be unsourced.
+- Cues are saved with the session (History entry kind `cue`, with trigger, sources, grounding, model, prompt version `cues-v3`, spoken time and latency), listed under History → AI cues, exported to Markdown as `> Helix cue:` lines and read back by the Markdown import. They are not used as knowledge for later answers. A session whose only content is a cue is not proposed by History clean-up as empty.
+- Evaluator (`scripts/cue-replay.mjs`, `scripts/lib`, invented fixtures): replays a timestamped transcript through the lane and scores the cues against a reference record. Only its dry run has been exercised.
+- Fixed on the way (both from the original work): speech arriving during a copilot pass could be skipped once the 60,000-character buffer rolled over; a cue could attach to a sentence an earlier pass had already analysed.
+
+**How cues fit what 0.14 to 0.16.1 added**
+- One pop-up scheduler on the hidden display (`glasses-hud.ts`) for cues, verdicts, conflicts, to-do confirmations, proposals, the suggested line or question, and (with cues off) concepts and lookups. Rank on one scale: correct 8; math, contradicted check 7; counter, conflict 6; answer cue, other verdicts 5; background, to-do 4; caveat, proposal, suggested line 3; support 2; define, concept, lookup 1. Waiting pop-ups go by rank, then by the most recent words; six wait at most.
+- Pacing, for every pop-up: 4 s of quiet between two pop-ups unless the next has rank 7 or more; at most six start per minute; a higher-ranked one may replace one that has been up 3 s; none starts while the wearer is speaking; a cue is dropped 60 s after its words were spoken. An answer always takes the display first. **This applies with live cues off too**, so pop-ups no longer follow each other without a pause as in 0.16.1.
+- Cues use the 0.16 hidden-display page as it is: content only, centred, no type tag. The tags (FIX, MATH, COUNTER, ANSWER, CONTEXT, CAVEAT, EVIDENCE, TERM) appear on the phone, in History and in the LIVE view of the woken HUD.
+- A line to say (0.16) keeps its rules: one at a time, one per 20 s, at least 10 s on screen, tap marks it said. Only a pop-up of rank 7 or more interrupts it, and it then comes back. Its rank (3, with a proposal) is a judgement made without a device; see the gates.
+- One response per question. A question the answer queue (0.14) answered, deduplicated or answered proactively gets no `answer` cue and no proposal (`noteAnswered`). A line the monologue guard (0.15) marks as monologue gets neither as well; factual cues about it are still allowed. While cues are on, lookups are not requested and the automatic web fact check stands down (unchanged with cues off; manual verify unchanged). Concept and lookup pop-ups give way to cues; proposals do not.
+- Language (0.16.1): a cue is written in the language of the sentence it responds to, not of the session. The prompt says so, and for the web-grounded write the code decides from the trigger line (`cueLanguage`).
+- Prompt versions stay per lane, as 0.16 has them: cues carry `cues-v3`.
+
+**Mac audio tap**
+- For calls taken on a Mac with headphones, where the glasses microphone hears neither side. A helper on the Mac (`apps/mac-tap`, `npm run tap`) captures system audio (the other party) and the Mac microphone (the wearer) and serves 20 ms frames over a local WebSocket, encrypted and authenticated by a pairing code (`helix-tap/1`, `audio-tap.ts`, `@noble/*` pinned to exact versions).
+- Setup → Audio source (the microphone choice moved here from Diagnostics): Glasses, Phone, or Mac audio tap, with a masked pairing-code field checked as typed, a connection mode, live state, a Reconnect button and a save opt-in for the code.
+- With the tap selected the glasses microphone is never opened. Every open and re-open path of 0.13.2 to 0.16 (start, hold, the overload guard's re-open, the silent-microphone watch, the glasses link returning, the return from the background) goes through `micControl` / `sendMic`, which do nothing for the tap. New: an Even microphone that still delivers while the tap is selected (a close lost before the switch) is closed again.
+- The Mac captures only while Helix listens: pause, a released hold and the 10-minute idle auto-pause (0.15) pause it; disconnect, exit, dispose, a failed provider session and switching away close the link; a page freeze pauses it and the return resumes it; a link paused for 2 minutes is closed.
+- The overload guard and token bucket do not apply to tap audio (they measure the Even host's event queue). A backlog is bounded by the tap's own limits: 1 s on the Mac, 1.5 s on arrival, 3 s waiting for the uplink.
+- Speech recognition (0.16.1): languages, accuracy and spelling hints apply as for any source. Where Setup says far-field noise reduction, tap audio is sent with near-field; Off stays off; the saved setting is not changed. The silence gate works on tap audio unchanged: its noise floor has a minimum, so digitally silent audio does not break the wake level (the existing gate test already uses all-zero samples).
+- Glasses: "mac audio tap disconnected", "mac tap still off · N min", "mac audio tap connected" and the missing-permission lines show on the last line of the hidden display (the status line of the full HUD). Diagnostics has an `audio tap:` line and `mac-tap` events; `stt-start` names the source and the noise reduction actually asked for. The pairing code is in none of them (pinned by a test that searches the view, the log, the feed and storage).
+- Manifest: `network.whitelist` gains exactly `audioTapOrigins()` (`ws://helix-tap.local:8787` and `ws://172.20.10.2:8787` to `.14`); a test fails if the two drift or any other non-TLS origin appears. `app.json` is 0.17.0; `min_app_version` and `min_sdk_version` are unchanged.
+
+**Dropped or adapted in the port, and why**
+- `utterance.ts` (`UtteranceCoalescer`) and `CopilotCue.transcriptIds`: dropped. It joined lines that the client's 300 ms / 6 s commits split mid-sentence. Since 0.14 the transport ignores a `vad` commit with realtime transcription and ends turns itself (`direct-transport.ts`, `audio.commit`), so the split no longer happens on the default path; a test pins that. Uploaded transcription still splits and is not joined (0.16.1 lists the fixed 300 ms pause and 6 s segments as left as they were).
+- The original cue header ("FIX 1/2" in the title, hints in the status line) and its wide BODY panel: dropped for the 0.16 one-container page and its footer line.
+- The original gate name `isBackchannel` in `cues.ts`: renamed `isCueFiller`, because the transport has its own, narrower `isBackchannel` for the monologue guard.
+- The original retry of a cut-off copilot reply (once) and its fixed cue cooldown after a failure: replaced by the target's two retries and doubling back-off.
+- The original `micControl(open)` wrapper: folded into the target's deadline-aware `micControl`.
+- Candidate mode: cues off by preset. That mode is built around replies to say and questions the interviewer may ask, and a stream of cue pop-ups beside them was not judged safe without a device. The switch in Setup still turns them on.
+
+**Existing tests changed**
+- Pacing: `glasses-hud-ambient.test.ts` (one wait for the quiet gap), `v16-display-fix.test.ts` and `v16-glasses.test.ts` (waits between consecutive pop-ups lengthened from 6 s to 9.1 s, and one to 15 s for the per-minute cap).
+- Types only: `v15-mic.test.ts`, `v15-mic-fix.test.ts` (`micSource` is now glasses, phone or `mac-tap`).
+- Defaults: `config.test.ts` and `v13-providers-length.test.ts` expect `cues` and `cueModel` in the copilot settings; the whitelist test exempts exactly the fourteen tap origins.
+- Lanes that stand down with cues on: `history.integration.test.ts` (automatic fact-check tests connect with cues off) and one `rehearsal.e2e.test.ts` case (lookup and proposal expectations, cues off); each has a new neighbour that runs the same flow with cues on.
+
+**Not verified**
+- No live model: whether cues appear at the right moment, are worth reading, come out in the right language in a mixed conversation, and whether a live model keeps opinion questions (proposal) and factual ones (answer cue) apart. The evaluator has never been run with a key.
+- Cost: with cues on the copilot pass runs as often as every 3 s of substantive talk instead of on the slower timer, plus up to two web-grounded writes at a time. Not measured.
+- Device-only, cues: readability and pacing of cue pop-ups on the lens, the rank of a line to say against cues in a real interview, the 4 s gap and six-per-minute cap for verdicts and conflicts with cues off, the hold while the wearer speaks (needs correct speaker roles), behaviour with uploaded transcription where lines still split.
+- Device-only, tap: whether the Even app accepts `ws://`, `.local` and IP entries in the manifest and lets the plugin page open `ws://` to a LAN host; mDNS in the WebView; Personal Hotspot addressing; behaviour when the phone locks; latency over a real link; near-field noise reduction and the silence gate on real call audio; the 10-minute idle pause in a long quiet call; speaker attribution with headphones. Full list in `docs/AUDIO_TAP.md`. Microphone capture on the Mac and its permission prompts are listed as unverified in `apps/mac-tap/README.md`.
+
+## v0.16.1 — mixed-language transcription
+
+A wearer reported poor live transcription in conversations that mix English and Mandarin: wrong words, missing words and whole sentences, and a long wait before text appears, for both speakers. There was no diagnostics log, and nothing here was run against a provider or on glasses. Each change below follows from reading the code path and the provider's documentation, and is covered by tests on fake sockets and fetchers.
+
+**What the code did (evidence from the source)**
+- Recognition was limited to one language: `languages: ["en"]` by default. "Mixed languages" (0.16.0) sent no language at all and was off by default.
+- A Chinese setting was sent as bare `zh`, a code the provider's documentation does not list; unsupported codes are rejected.
+- A rejected `session.update` was reported once as "OpenAI Realtime reported a transcription error" and then ignored. The session went on without its language, delay and prompt.
+- The transcription prompt was the last 200 characters of the transcript, sent once when the socket opened: empty at the start of a session and never updated.
+- A speaker quieter than the speech level (3x the noise floor, at least 0.006) had every turn committed at its first recognised word, so each word became a turn of its own. Their voice also became the noise floor within about two seconds.
+- The silence gate re-opened only above a fixed 0.004, however low the room's noise floor was, and it closed on sound that re-opened it at once, clearing the audio the server held.
+- Uploaded transcription (GPT Transcribe, Whisper, Deepgram, Soniox) dropped any segment that never reached a fixed 0.018, without a trace.
+- A turn that came back with no words was dropped silently. A turn with no result held every later caption for up to 15 s.
+
+**Languages**
+- Setup → Speech recognition has a list of spoken languages in place of the single language and the "Mixed languages" switch. Tick several; none ticked means no hint.
+- OpenAI Realtime gets the list as `languages`, in documented code forms only: two-letter codes, `yue`, and `zh-cn` / `zh-tw` / `zh-hk` for Chinese. Bare `zh` is never sent.
+- Other transcription choices: Whisper and `gpt-4o-mini-transcribe` get one `language` when exactly one is ticked, otherwise none. `gpt-transcribe` gets none, as before. Deepgram gets `language=multi` unless English is the only language. Soniox gets `language_hints` for every ticked language.
+- Default with nothing saved: the phone's languages plus English; English alone on an English-only phone. A single language saved by an older version is kept and the phone's languages are added. "Mixed languages" stays "no hint". A list saved by the wearer is never changed. iOS reports only the phone's first language, so an English-set iPhone still starts with English alone: tick the other languages.
+- `locale` in the session protocol is the first language, or `auto`.
+
+**Recognition options (OpenAI Realtime)**
+- The prompt is one line describing the setting and the language mix ("Speakers mix English and Mandarin Chinese, sometimes within one sentence…"), 200 characters at most.
+- Spelling hints (`keywords`): people named in this conversation, people from the People tab, terms explained in this conversation. At most 40 terms of 40 characters, no URLs, numbers or key-like text. Sent when the socket opens and, after a change, at the next pause in speech. A switch turns it off.
+- Noise reduction: `far_field` by default; Near-field or Off in Setup.
+- Accuracy: Fast (`delay: "low"`, as before), Balanced (`medium`), Accurate (`high`).
+- A rejected `session.update` is no longer ignored. The field the error names, or else the next of `delay`, `keywords`, `noise_reduction`, `languages`, `prompt`, is left out and the session is sent again, for the rest of the session. No error is shown; Diagnostics gets a line. A client secret refused with HTTP 400 is requested once more without options before falling back to the key.
+
+**Endpointing and the silence gate**
+- A turn that never reached the speech level ends after a pause counted from its last recognised word.
+- While words are arriving for a turn, the noise floor can fall but not rise.
+- The gate re-opens at 1.8x the measured noise floor and, in a quiet room, at no more than 3x the floor (0.004 was a fixed minimum). It closes only after 3 s below its own re-open level.
+- Setup → "Pause the audio upload during silence" turns the gate off.
+- Uploaded transcription also uploads a segment with 0.2 s of sound at 3x the measured noise floor.
+
+**Diagnostics** (no words, no keys)
+- `stt-start`: provider, languages, accuracy, noise reduction, number of spelling hints, gate, microphone.
+- `stt`: what the provider was asked for and what it rejected. `stt-session-rejected`, `stt-session-accepted`, `stt-reconnected` as they happen.
+- `stt-stats` at pause, stop and every 5 minutes: seconds of audio received, sent and held back as silence, turns committed and dropped, final, empty and failed transcripts, median commit-to-final and speech-to-first-word times, reconnects.
+- `stt-gate`: times the gate opened, the noise floor, and the loudest frame it held back next to the level that would have opened it.
+
+**Not verified**
+- No live provider call and no glasses. Whether recognition of a mixed conversation improves is not known.
+- Not confirmed with the provider: that `gpt-live-transcribe` accepts `delay` (its documentation contradicts itself), `keywords`, `noise_reduction` and each two-letter code in the list beyond the documented examples; that a rejection arrives as an `error` event before any transcript; that `session.updated` confirms an update; that an update sent between turns is harmless; that the prompt influences which language is written; whether the model keeps context across turns; that Deepgram's multilingual mode covers Chinese.
+- Device-only: real microphone levels of a far speaker against the gate and the speech level; whether far-field noise reduction helps or removes a distant voice; latency of Balanced and Accurate; data and battery with the gate re-opening lower.
+- Left as it was: the 0.8 s of audio kept from before the gate opens, the 16 to 24 kHz linear resampler, the 25 s turn limit, the fixed 300 ms pause and 6 s segments of uploaded transcription, and the rate guard that drops audio on a phone that falls behind (already logged as `mic` lines).
+
 ## v0.16.0 — lines to say, centred full-canvas pop-ups, history clean-up, imports
 
 Prompted by a real session (a podcast about being present) that produced "Could you clarify…", an interviewer answer key, repeated "asked Helix…" lines, and pop-ups in the top-left corner.

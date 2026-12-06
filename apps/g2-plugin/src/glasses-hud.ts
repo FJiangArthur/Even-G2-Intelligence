@@ -34,6 +34,9 @@
  * prefix, centred in that container with leading spaces and blank lines (centreBlock). The page marker
  * ("1/2"), a gesture hint and a problem ("! …") share its last line, and only when there is one to show.
  * A streaming answer page stays top-left until the page is complete, so it is not re-centred per token.
+ * v0.17: live cues (SDK CopilotCue) join the same pop-up queue. One scheduler ranks every pop-up that is not
+ * an answer, ages a cue from when its words were spoken, paces pop-ups and holds them while the wearer
+ * speaks (see CUE_QUEUE). With live cues on, concept and lookup pop-ups give way to cues.
  */
 import { recordDiagnostic } from "./diagnostics";
 import {
@@ -51,8 +54,8 @@ import {
   TextContainerUpgrade,
 } from "@evenrealities/even_hub_sdk";
 import * as conversationSdk from "@helix/conversation-sdk";
-import { MODE_PROFILES, PICKER_MODES, modeProfile, todoShort } from "@helix/conversation-sdk";
-import type { CopilotClaim, CopilotConcept, CopilotSuggestion, HudMirror, VerificationResult } from "@helix/conversation-sdk";
+import { MODE_PROFILES, PICKER_MODES, cuePriority, modeProfile, todoShort } from "@helix/conversation-sdk";
+import type { CopilotClaim, CopilotConcept, CopilotSuggestion, CueType, HudMirror, VerificationResult } from "@helix/conversation-sdk";
 import { AnswerPager, pageReadingMs, paginateAnswer, type PageLayout } from "./answer-pager";
 import { blankImage, centeredImage, drawBitmap, encodeGrayPng, type GrayImage } from "./glasses-image";
 import { ICONS, MASCOT_FRAMES, modeIcon, textBitmap, type MascotState } from "./pixel-art";
@@ -599,7 +602,7 @@ function rightAlign(text: string, width: number): string {
   return `${" ".repeat(Math.max(0, Math.floor((width - hudTextWidth(line)) / hudGlyphWidth(" "))))}${line}`;
 }
 
-type ItemKind = "concept" | "conflict" | "ask" | "verification" | "fact-check" | "fact" | "suggestion" | "todo";
+type ItemKind = "concept" | "conflict" | "ask" | "verification" | "fact-check" | "fact" | "suggestion" | "todo" | "cue";
 interface HudItem {
   readonly key: string;
   readonly sig: string;
@@ -612,7 +615,20 @@ interface HudItem {
   readonly source?: string;
   /** v0.16 pop-up on the hidden display: content only, no title or label. Absent = this item does not pop up. */
   readonly ambient?: string;
+  /** v0.17 live cue: its rank (correct = 8 … define = 1) and when its words were spoken (it is aged from there). */
+  readonly priority?: number;
+  readonly spokenAt?: number;
+  /** v0.17: an ask of kind "propose" (a reply the wearer could give). Live cues do not supersede it. */
+  readonly proposal?: boolean;
 }
+
+/**
+ * v0.17 type tag of a live cue, for the phone, History and the woken HUD's LIVE view ("FIX · title: body").
+ * The hidden display shows content only (v0.16): a cue pops up as its finding and its explanation, with no tag.
+ */
+export const CUE_TAG: Readonly<Record<CueType, string>> = Object.freeze({
+  correct: "FIX", math: "MATH", counter: "COUNTER", answer: "ANSWER", background: "CONTEXT", caveat: "CAVEAT", support: "EVIDENCE", define: "TERM",
+});
 
 /** "web check", or "news check" when the search was biased to recent reporting (Setup → news search). */
 const checkKind = (result: { recency?: string }, plain: string) => result.recency === "news" ? "news check" : plain;
@@ -666,7 +682,7 @@ function collectItems(snapshot: PresentationSnapshot): HudItem[] {
     // Lookups pop up when their answer arrived, not while pending or after a failure.
     const settled = ask.status !== "pending" && ask.status !== "failed";
     items.push({ key: `k:${ask.id}`, sig: `${ask.status}|${ask.answer ?? ""}`, kind: "ask", live,
-      ...(settled ? { ambient: titled(topic, oneLine(ask.answer ?? "")) } : {}) });
+      ...(settled ? { ambient: titled(topic, oneLine(ask.answer ?? "")) } : {}), ...(ask.kind === "propose" ? { proposal: true } : {}) });
   }
   for (const result of snapshot.verifications) {
     const summary = oneLine(result.summary);
@@ -683,6 +699,15 @@ function collectItems(snapshot: PresentationSnapshot): HudItem[] {
     items.push({ key: `f:${result.id}`, sig: `${result.status}|${result.summary}`, kind: "fact-check",
       live: titled(verdictLabel(result.status), `${oneLine(result.claim)}${summary ? ` — ${summary}` : ""}`),
       check, ambient: verdictPopUp(result.status, oneLine(result.claim), summary), ...(source ? { source } : {}) });
+  }
+  for (const cue of snapshot.cues ?? []) {
+    const tag = CUE_TAG[cue.type] ?? "CUE", head = oneLine(cue.title ?? ""), text = oneLine(cue.body ?? "");
+    if (!head && !text) continue;
+    const source = verdictSourceLine(cue.sources ?? []);
+    const priority = Number.isFinite(cue.priority) ? Math.max(0, Math.min(CUE_TOP_PRIORITY, cue.priority)) : cuePriority(cue.type);
+    // Hidden display: the finding, then the explanation. Content only, like every pop-up there.
+    items.push({ key: `q:${cue.id}`, sig: `${cue.type}|${head}|${text}`, kind: "cue", live: `${tag} · ${titled(head, text)}`, ambient: head && text ? `${head}\n${text}` : head || text, priority,
+      ...(Number.isFinite(cue.spokenAt) ? { spokenAt: cue.spokenAt } : {}), ...(source ? { source } : {}) });
   }
   for (const fact of snapshot.summary?.keyFacts ?? []) {
     items.push({ key: `kf:${oneLine(fact).toLowerCase()}`, sig: "", kind: "fact", live: `Fact: ${oneLine(fact)}` });
@@ -722,8 +747,42 @@ const CAPS = { concepts: 5, claims: 6, checks: 5, summaryPages: 3, suggestions: 
 const HANDLED: HudCommand = Object.freeze({ type: "handled" });
 const HINT_CAPTION = "tap: act · double-tap: menu\nhold: talk · swipe ↑↓: views";
 const VERIFY_PENDING_MS = 45_000;
-/** Ambient cues: at most CUE_QUEUE wait their turn; one that waited longer than CUE_STALE_MS is dropped. */
-const CUE_QUEUE = 3, CUE_STALE_MS = 45_000, CUE_PAGES = 3, CUE_PAGES_DETAILED = 6, CUE_LAST_PAGE_MS = 5000;
+/**
+ * v0.17 pop-up scheduler of the hidden display. ONE queue and one policy for every pop-up that is not an
+ * answer: live cues, verdicts, conflicts, to-do changes, proposals, concepts and lookups (while live cues
+ * are off) and the suggested line or question. Waiting pop-ups are ranked by priority, then by the most
+ * recent words; at most CUE_QUEUE wait (the lowest-ranked is dropped first). A live cue is aged from when
+ * its words were SPOKEN and dropped LIVE_CUE_STALE_MS later; other pop-ups are dropped CUE_STALE_MS after
+ * they arrived. An answer always takes the display first.
+ */
+const CUE_QUEUE = 6, CUE_STALE_MS = 45_000, CUE_PAGES = 3, CUE_PAGES_DETAILED = 6, CUE_LAST_PAGE_MS = 5000;
+export const LIVE_CUE_STALE_MS = 60_000;
+/** Pacing: quiet time between the end of one pop-up and the start of the next, unless the next is urgent (FIX, MATH, a contradicted check). */
+export const CUE_GAP_MS = 4000, CUE_URGENT_PRIORITY = 7;
+/** Pacing: pop-ups that may start within any CUE_WINDOW_MS. */
+export const CUE_PER_MINUTE = 6, CUE_WINDOW_MS = 60_000;
+/** A waiting pop-up of higher priority may replace one that has been on screen at least this long. */
+export const CUE_REPLACE_AFTER_MS = 3000;
+/** The wearer counts as speaking this long after their last live words; no pop-up starts meanwhile. */
+export const SELF_SPEECH_GAP_MS = 2000;
+const CUE_TOP_PRIORITY = 8;
+/**
+ * Rank of a suggested line or question among the pop-ups, on the cue scale: with a proposal (both are
+ * something to say). Corrections, arithmetic, counter-evidence, answers and background go first; a caveat,
+ * supporting evidence or a definition waits behind it.
+ */
+export const SUGGESTION_PRIORITY = 3;
+/** Fixed rank of the pop-ups that are not live cues, on the cue scale (correct = 8 … define = 1). */
+function itemPriority(item: HudItem): number {
+  switch (item.kind) {
+    case "cue": return item.priority ?? 1;
+    case "verification": case "fact-check": return item.sig.startsWith("contradicted|") ? 7 : 5;
+    case "conflict": return 6;
+    case "todo": return 4;
+    case "ask": return 3;
+    default: return 1;
+  }
+}
 /** Ambient: "● listening" / "○ paused" shows this long after the mic state changes. */
 const STATUS_CUE_MS = 4000;
 /** v0.16: the active mode shows this long at session start on the hidden display ("Mode: Interviewer"). */
@@ -737,9 +796,19 @@ export const SUGGESTION_CUE_MS = 10_000;
 /** A transient problem (glasses.notice) shows this long in the status line; the answer stays up. */
 export const NOTICE_MS = 6000;
 /** A cue that pops up on the blank ambient display: its pages (content only), the page shown and when it turns / expires. */
-interface AmbientCue { readonly key: string; readonly pages: readonly string[]; readonly at: number; page: number; until: number;
+interface AmbientCue { readonly key: string; readonly pages: readonly string[];
+  /** Age base: when the words were spoken (live cue) or when the item arrived; dropped `staleMs` later while waiting. */
+  readonly at: number; readonly staleMs: number;
+  readonly priority: number;
+  /** A live cue (SDK cue); it also waits while the HUD is woken. */
+  readonly live: boolean;
+  page: number; until: number;
+  /** When this pop-up went on screen, and whether it was counted against the per-minute cap. */
+  shownAt: number; counted: boolean;
   /** Minimum time on the last page (default CUE_LAST_PAGE_MS). */ readonly minMs?: number;
   /** A line to say (suggestion kind "say"): a tap marks it said. */ readonly say?: boolean }
+/** Waiting order: higher priority first, then the most recently spoken. */
+const cueRank = (a: AmbientCue, b: AmbientCue) => b.priority - a.priority || b.at - a.at;
 /** What is popping up on the hidden display: wrapped lines, whether they are centred, and what the last line adds. */
 interface AmbientPop { readonly lines: readonly string[]; readonly centred: boolean; readonly position?: string; readonly hint?: string }
 /** Candidate mode: the wearer is the candidate, so an answer to the interviewer's question is a reply to say. */
@@ -898,6 +967,12 @@ export class GlassesHud implements GlassesSurface {
   private readonly saidLines = new Set<string>();
   private cue?: AmbientCue;
   private cueQueue: AmbientCue[] = [];
+  /** When the last pop-up left the screen, and when the recent ones started (pacing). */
+  private cueEndedAt = -Infinity;
+  private popTimes: number[] = [];
+  /** Last live words of the wearer: text of their partial transcript and when it last changed (or their sentence ended). */
+  private selfPartial = "";
+  private selfSpokeAt = -Infinity;
   private statusCueAt?: number;
   private ambientTimer?: ReturnType<typeof setTimeout>;
   /** Pages one ambient cue may use; follows Setup → Answer length. */
@@ -1183,11 +1258,16 @@ export class GlassesHud implements GlassesSurface {
       }
       for (const key of [...this.seen.keys()]) if (!keys.has(key)) this.seen.delete(key);
       this.countUnseen(snapshot);
+      let selfPartial = "";
       for (const item of snapshot.feed) {
         if (item.kind !== "transcript" || !item.body.trim()) continue;
-        if (item.id === PARTIAL_ID) this.partialSeenAt = now;
-        else if (!this.finalsSeen.has(item.id)) this.finalsSeen.set(item.id, now);
+        const self = speakerTag(item) === "You: ";
+        if (item.id === PARTIAL_ID) { this.partialSeenAt = now; if (self) selfPartial = item.body; }
+        else if (!this.finalsSeen.has(item.id)) { this.finalsSeen.set(item.id, now); if (self) this.selfSpokeAt = now; }
       }
+      // The wearer is mid-sentence while their live partial keeps changing (see selfSpeaking).
+      if (selfPartial && selfPartial !== this.selfPartial) this.selfSpokeAt = now;
+      this.selfPartial = selfPartial;
       while (this.finalsSeen.size > FEED_LIMIT) this.finalsSeen.delete(this.finalsSeen.keys().next().value!);
       for (const item of snapshot.feed) if (item.kind === "answer" && !item.streaming && !this.answerSeenAt.has(item.id)) this.answerSeenAt.set(item.id, now);
       while (this.answerSeenAt.size > FEED_LIMIT) this.answerSeenAt.delete(this.answerSeenAt.keys().next().value!);
@@ -1294,6 +1374,7 @@ export class GlassesHud implements GlassesSurface {
     this.saidLines.clear(); this.modeNoticeAt = undefined;
     for (const key of RAIL_ROWS) this.unseen[key] = 0;
     this.awakeUntil = 0; this.cue = undefined; this.cueQueue = [];
+    this.cueEndedAt = -Infinity; this.popTimes = []; this.selfPartial = ""; this.selfSpokeAt = -Infinity;
     if (this.menu) this.closeMenu();
   }
 
@@ -1361,10 +1442,10 @@ export class GlassesHud implements GlassesSurface {
     try { this.refresh(); } catch (error) { this.reportRenderError(error); }
   }
 
-  /** The menu gesture on the blank display: show the full HUD until idle. */
+  /** The menu gesture on the blank display: show the full HUD until idle. Live cues keep waiting (LIVE lists them). */
   private wake(): void {
     this.awakeUntil = this.now() + this.idleMs;
-    this.cue = undefined; this.cueQueue = [];
+    this.cue = undefined; this.cueQueue = this.cueQueue.filter(cue => cue.live);
   }
   /** A gesture on the woken HUD restarts the idle time. */
   private touch(): void {
@@ -1380,8 +1461,16 @@ export class GlassesHud implements GlassesSurface {
 
   /** A new or changed LIVE item becomes a cue that pops up on the blank display: its content, with no title. */
   private offerCue(item: HudItem, now: number): void {
-    if (!this.ambientSession() || this.awakeUntil > now) return;
+    if (!this.ambientSession()) return;
+    const live = item.kind === "cue";
+    // While the HUD is woken its views show what arrives; only live cues still wait for the hidden display.
+    if (this.awakeUntil > now && !live) return;
     if (!item.ambient) return;
+    // v0.17: live cues supersede concept and lookup pop-ups (both stay in their views and on the phone).
+    // A proposal is not superseded: a cue never drafts a reply, so it is the one response to that question.
+    if (this.snapshot?.cuesEnabled && (item.kind === "concept" || (item.kind === "ask" && !item.proposal))) return;
+    const at = live ? item.spokenAt ?? now : now, staleMs = live ? LIVE_CUE_STALE_MS : CUE_STALE_MS;
+    if (now - at >= staleMs) return; // the words are too old to comment on
     const box = this.ambientBox(), room = box.lines - 1; // the last line is kept for the page marker
     // Verdict pop-ups end with the dated source line (news search), so the wearer sees how fresh the evidence is.
     const lines = wrapText(clean(`${item.ambient}${item.source ? `\n${item.source}` : ""}`), box.width);
@@ -1406,8 +1495,48 @@ export class GlassesHud implements GlassesSurface {
       if (page.some(line => line.trim())) pages.push(page.join("\n"));
     }
     if (!pages.length) return;
-    if (this.cue?.key === item.key) this.cue = undefined; // the item changed while on screen: show the new text
-    this.cueQueue = [...this.cueQueue.filter(cue => cue.key !== item.key), { key: item.key, pages, at: now, page: 0, until: 0 }].slice(-CUE_QUEUE);
+    const shown = this.cue?.key === item.key ? this.cue : undefined;
+    if (shown) this.cue = undefined; // the item changed while on screen: show the new text
+    const next: AmbientCue = { key: item.key, pages, at, staleMs, priority: itemPriority(item), live, page: 0, until: 0, shownAt: 0, counted: !!shown?.counted };
+    this.cueQueue = [...this.cueQueue.filter(cue => cue.key !== item.key), next].sort(cueRank).slice(0, CUE_QUEUE);
+  }
+
+  /**
+   * True while the wearer is talking: holding to talk, or their live partial transcript changed (or their
+   * sentence ended) less than SELF_SPEECH_GAP_MS ago. A pop-up never starts over the wearer's own sentence.
+   * Needs speaker tags: with untagged audio nothing is held.
+   */
+  private selfSpeaking(now: number): boolean {
+    if (this.interaction && /HOLDING/u.test(this.interaction.text)) return true;
+    return now - this.selfSpokeAt < SELF_SPEECH_GAP_MS;
+  }
+
+  /** Pop-ups started within the last CUE_WINDOW_MS (oldest first). */
+  private recentPops(now: number): number[] {
+    return this.popTimes = this.popTimes.filter(time => now - time < CUE_WINDOW_MS);
+  }
+
+  /** Why the best waiting pop-up cannot start now: the time it may (Infinity = on the next event), or 0 = it may. */
+  private cueHoldUntil(next: AmbientCue, now: number): number {
+    if (this.selfSpeaking(now)) return this.selfSpokeAt + SELF_SPEECH_GAP_MS > now ? this.selfSpokeAt + SELF_SPEECH_GAP_MS : Infinity;
+    const pops = this.recentPops(now);
+    if (!next.counted && pops.length >= CUE_PER_MINUTE) return pops[0]! + CUE_WINDOW_MS;
+    const shown = this.cue;
+    if (shown) {
+      // Only something more important takes the display, and only once the wearer had time to read a line.
+      if (next.priority <= shown.priority) return Infinity;
+      // A suggested line stays the time it needs to be read and said (v0.14), unless what waits is urgent.
+      const after = shown.key.startsWith("s:") && next.priority < CUE_URGENT_PRIORITY ? Math.max(CUE_REPLACE_AFTER_MS, shown.minMs ?? 0) : CUE_REPLACE_AFTER_MS;
+      return now - shown.shownAt >= after ? 0 : shown.shownAt + after;
+    }
+    if (next.priority < CUE_URGENT_PRIORITY && now - this.cueEndedAt < CUE_GAP_MS) return this.cueEndedAt + CUE_GAP_MS;
+    return 0;
+  }
+
+  /** The pop-up on screen is done (read, closed or replaced): the quiet gap starts. */
+  private endCue(now: number): void {
+    this.cue = undefined;
+    this.cueEndedAt = now;
   }
 
   /** Reading time of the cue's current page; the last page stays at least CUE_LAST_PAGE_MS. */
@@ -1426,7 +1555,7 @@ export class GlassesHud implements GlassesSurface {
     const open = (this.snapshot?.suggestions ?? []).filter(item => !item.askedAt && oneLine(item.question) && !this.saidLines.has(questionKey(item.question))) as KindedSuggestion[];
     const live = new Set(open.map(item => `s:${questionKey(item.question)}`));
     const gone = (cue: AmbientCue) => cue.key.startsWith("s:") && !live.has(cue.key);
-    if (this.cue && gone(this.cue)) this.cue = undefined;
+    if (this.cue && gone(this.cue)) this.endCue(now);
     this.cueQueue = this.cueQueue.filter(cue => !gone(cue));
     this.suggestionDue = 0;
     const top = open[0];
@@ -1441,8 +1570,9 @@ export class GlassesHud implements GlassesSurface {
     const lines = fitLines(clean(`${theyMayAsk(top) ? "They may ask: " : ""}${oneLine(top.question)}`), box.lines - 1, box.width);
     this.suggestionCueAt = now;
     // One suggestion at a time: a newer top one replaces an older one still waiting.
-    this.cueQueue = [...this.cueQueue.filter(cue => !cue.key.startsWith("s:")),
-      { key, pages: [lines.join("\n")], at: now, page: 0, until: 0, minMs: SUGGESTION_CUE_MS, ...(sayLine(top) ? { say: true } : {}) }].slice(-CUE_QUEUE);
+    const next: AmbientCue = { key, pages: [lines.join("\n")], at: now, staleMs: CUE_STALE_MS, priority: SUGGESTION_PRIORITY, live: false, page: 0, until: 0, shownAt: 0, counted: false,
+      minMs: SUGGESTION_CUE_MS, ...(sayLine(top) ? { say: true } : {}) };
+    this.cueQueue = [...this.cueQueue.filter(cue => !cue.key.startsWith("s:")), next].sort(cueRank).slice(0, CUE_QUEUE);
   }
 
   /**
@@ -1456,29 +1586,37 @@ export class GlassesHud implements GlassesSurface {
     // "sleep" (close) the Connect/Mode menu opened since.
     if (!ACTIVE.includes(this.glasses.status)) { this.awakeUntil = 0; this.cue = undefined; this.cueQueue = []; return; }
     if (this.awakeUntil && now >= this.awakeUntil) this.sleep();
-    if (this.awakeUntil) { this.cue = undefined; this.cueQueue = []; return; }
+    // While the HUD is woken only live cues keep waiting (and keep ageing from when their words were spoken).
+    if (this.awakeUntil) { this.cue = undefined; this.cueQueue = this.cueQueue.filter(item => item.live && now - item.at < item.staleMs); return; }
     this.offerSuggestion(now);
     if (this.answerBusy()) {
-      // An answer has the display: the cue waits and starts over afterwards.
-      if (this.cue) { this.cueQueue = [{ ...this.cue, page: 0 }, ...this.cueQueue].slice(0, CUE_QUEUE); this.cue = undefined; }
+      // An answer has the display: the cue waits and starts over afterwards (unless it got too old meanwhile).
+      if (this.cue) { this.cueQueue = [{ ...this.cue, page: 0 }, ...this.cueQueue].sort(cueRank).slice(0, CUE_QUEUE); this.cue = undefined; }
       return;
     }
     const cue = this.cue;
     if (cue && now >= cue.until) {
       if (cue.page + 1 < cue.pages.length) { cue.page += 1; cue.until = now + this.cueReadMs(cue); }
-      else this.cue = undefined;
+      else this.endCue(now);
     }
-    this.cueQueue = this.cueQueue.filter(item => now - item.at < CUE_STALE_MS);
-    if (!this.cue && this.cueQueue.length) {
-      const next = this.cueQueue.shift()!;
-      next.page = 0; next.until = now + this.cueReadMs(next);
-      this.cue = next;
-      if (next.key.startsWith("s:")) {
-        // Shown: it never pops up again, and the gap to the next suggestion counts from now.
-        this.suggestionsCued.add(next.key.slice(2));
-        if (this.suggestionsCued.size > 200) this.suggestionsCued.delete(this.suggestionsCued.values().next().value!);
-        this.suggestionCueAt = now;
-      }
+    this.cueQueue = this.cueQueue.filter(item => now - item.at < item.staleMs);
+    const next = this.cueQueue[0];
+    if (!next || this.cueHoldUntil(next, now) !== 0) return;
+    this.cueQueue.shift();
+    const replaced = this.cue;
+    if (replaced) {
+      this.endCue(now); // a more important pop-up takes the display
+      // A suggested line that gave way comes back afterwards: it was not read to its end.
+      if (replaced.key.startsWith("s:")) this.cueQueue = [...this.cueQueue, { ...replaced, page: 0 }].sort(cueRank).slice(0, CUE_QUEUE);
+    }
+    next.page = 0; next.until = now + this.cueReadMs(next); next.shownAt = now;
+    if (!next.counted) { next.counted = true; this.popTimes.push(now); }
+    this.cue = next;
+    if (next.key.startsWith("s:")) {
+      // Shown: it never pops up again by itself, and the gap to the next suggestion counts from now.
+      this.suggestionsCued.add(next.key.slice(2));
+      if (this.suggestionsCued.size > 200) this.suggestionsCued.delete(this.suggestionsCued.values().next().value!);
+      this.suggestionCueAt = now;
     }
   }
 
@@ -1490,11 +1628,13 @@ export class GlassesHud implements GlassesSurface {
     const now = this.now();
     // A page swap that waits for the write back-off is retried when it ends, with either display setting.
     const swapAt = this.pageSwapDue() || this.splashSwapDue() ? Math.max(this.blockedUntil, this.timeoutUntil) : 0;
+    // The best waiting pop-up starts when the wearer stops talking, the quiet gap or the per-minute window ends, or it may replace the one on screen.
+    const next = this.cueQueue[0], waiting = next && !this.awakeUntil && !this.answerBusy() ? this.cueHoldUntil(next, now) : 0;
     const deadlines = (this.displayMode !== "ambient" ? [swapAt] : [this.awakeUntil, this.cue?.until ?? 0, (this.statusCueAt ?? -STATUS_CUE_MS) + STATUS_CUE_MS,
-      this.interaction ? this.interaction.at + 4001 : 0, ...this.cueQueue.map(cue => cue.at + CUE_STALE_MS),
+      this.interaction ? this.interaction.at + 4001 : 0, ...this.cueQueue.map(cue => cue.at + cue.staleMs), waiting,
       this.suggestionDue, this.notice ? this.notice.at + NOTICE_MS : 0,
       this.modeNoticeAt === undefined ? 0 : this.modeNoticeAt + MODE_NOTICE_MS,
-      swapAt]).filter(time => time > now);
+      swapAt]).filter(time => time > now && Number.isFinite(time));
     if (!deadlines.length) return;
     this.ambientTimer = setTimeout(() => {
       this.ambientTimer = undefined;
@@ -1532,9 +1672,9 @@ export class GlassesHud implements GlassesSurface {
     const cue = this.cue;
     if (cue) {
       // A tap on a line to say marks it said. It is never sent to Helix as a question.
-      if (cue.say && gesture === "click") { this.markSaid(cue.key.slice(2)); this.cue = undefined; return HANDLED; }
+      if (cue.say && gesture === "click") { this.markSaid(cue.key.slice(2)); this.endCue(this.now()); return HANDLED; }
       const page = cue.page + (gesture === "up" ? -1 : 1);
-      if (page >= cue.pages.length) this.cue = undefined;
+      if (page >= cue.pages.length) this.endCue(this.now());
       else if (page >= 0) { cue.page = page; cue.until = this.now() + this.cueReadMs(cue); }
       return HANDLED;
     }
@@ -2030,16 +2170,18 @@ export class GlassesHud implements GlassesSurface {
     if (glasses.status === "failed") {
       return { label: "LIVE", text: `Problem: ${oneLine(glasses.error ?? "Helix stopped.")}\n\nCheck the phone, then tap to try again.` };
     }
-    const items = this.ordered(["concept", "conflict", "ask", "verification", "fact-check", "fact", "todo"]);
+    const items = this.ordered(["cue", "concept", "conflict", "ask", "verification", "fact-check", "fact", "todo"]);
     if (!items.length) {
       const text = glasses.status === "listening"
-        ? "Listening…\n\nConcepts, lookups, claims and\nquestions appear as people talk."
+        ? this.snapshot?.cuesEnabled ? "Listening…\n\nCues, checks and claims\nappear as people talk." : "Listening…\n\nConcepts, lookups, claims and\nquestions appear as people talk."
         : "Mic is off.\n\nHold to talk, or start listening\non your phone or in the menu.";
       return { label: "LIVE", text };
     }
     const [newest, ...older] = items;
     const room = older.length ? 4 : BODY_LINES;
     const head = fitLines(clean(newest!.live), room, HUD_LINE_WIDTH.body);
+    // A live cue read in full here (the HUD is woken) does not pop up again when the display is hidden.
+    if (newest!.kind === "cue" && !head.at(-1)?.endsWith("…")) this.cueQueue = this.cueQueue.filter(cue => cue.key !== newest!.key);
     const lines = [...head];
     const left = BODY_LINES - head.length - 1;
     if (left > 0 && older.length) {

@@ -56,7 +56,7 @@ async function start(options: { listen?: boolean; repush?: () => Promise<boolean
     listeningAt = Date.now();
     await vi.waitFor(() => expect(presentation.snapshot().status).toBe("listening"));
   }
-  const frame = () => bridge.emit({ audioEvent: new AudioEvent({ audioPcm: new Uint8Array(640).fill(7), source: controller.micSource, speakerRole: AudioSpeakerRole.Other }) });
+  const frame = () => bridge.emit({ audioEvent: new AudioEvent({ audioPcm: new Uint8Array(640).fill(7), source: controller.micSource as AudioInputSource, speakerRole: AudioSpeakerRole.Other }) });
   /** One audio event every 24 ms (42 a second, the measured rate) for `ms`. */
   const deliver = async (ms: number): Promise<void> => {
     for (let elapsed = 0; elapsed < ms; elapsed += 24) { await vi.advanceTimersByTimeAsync(24); frame(); }

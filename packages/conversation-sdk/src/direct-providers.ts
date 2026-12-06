@@ -3,12 +3,13 @@ import type { Citation, ReasoningEffort } from "./copilot-types.js";
 import { answerModelInfo, firstAccessibleModel, liveReasoningEffort, type RawUsage } from "./model-catalog.js";
 import { chatAnswerStream } from "./chat-providers.js";
 import type { AnswerProviderInfo } from "./provider-registry.js";
+import { deepgramLanguage, sonioxLanguageHints, speechLanguagesFromLocale, uploadLanguageCode } from "./speech-languages.js";
 export type DirectFetch = (input: string, init?: RequestInit) => Promise<Response>;
 export const OPENAI_BASE = "https://api.openai.com/v1";
 export const TRANSCRIPTION_MODELS: Readonly<Record<string, string>> = {
   "openai-realtime": "gpt-live-transcribe", "openai-transcribe": "gpt-transcribe",
   "openai-whisper": "whisper-1", "openai-compatible": "gpt-4o-mini-transcribe",
-  deepgram: "nova-3", soniox: "stt-rt-v5",
+  deepgram: "nova-3", soniox: "stt-rt-v6",
 };
 export class DirectProviderError extends Error {
   constructor(public readonly code: string, message: string, public readonly retryable = false) { super(message); }
@@ -156,6 +157,18 @@ export function parseResponseOutput(value: unknown): { text: string; sources: Ci
   const usage = isRecord(value) ? parseResponsesUsage(value.usage) : undefined;
   return { text, sources: [...sources.values()].slice(0, 8), webSearchCalls, ...(usage ? { usage } : {}) };
 }
+/** Pages the hosted web search returned, when the request asked for them (`include: ["web_search_call.action.sources"]`). */
+export function parseWebSearchSources(value: unknown): Citation[] {
+  const pages = new Map<string, Citation>();
+  for (const item of isRecord(value) && Array.isArray(value.output) ? value.output : []) {
+    if (!isRecord(item) || item.type !== "web_search_call" || !isRecord(item.action) || !Array.isArray(item.action.sources)) continue;
+    for (const source of item.action.sources) {
+      const page = isRecord(source) ? parseCitation({ type: "url_citation", url: source.url, title: source.title }) : undefined;
+      if (page && !pages.has(page.url) && pages.size < 60) pages.set(page.url, page);
+    }
+  }
+  return [...pages.values()];
+}
 /** Removes provider citation controls and inline markdown links so text stays speakable. */
 export function stripCitationMarkers(text: string): string {
   return text.replace(/\uE200[^\uE201]*\uE201/gu, "")
@@ -257,6 +270,11 @@ export function pcmWav(samples: Int16Array): Uint8Array<ArrayBuffer> {
 export interface TranscribeOptions {
   /** Recent transcript context (last ~200 chars are sent) for models that accept `prompt`. */
   readonly prompt?: string;
+  /**
+   * v0.16.1: the spoken languages as tags (speech-languages.ts); empty sends no language hint. When absent
+   * the legacy `language` argument (one locale, or "auto") is used.
+   */
+  readonly languages?: readonly string[];
 }
 /**
  * v0.16 speech language "auto" (mixed languages): recognition is not pinned to one language. It is a value
@@ -271,12 +289,15 @@ export function speechLanguageHint(locale: string | undefined): string | undefin
   return hint && /^[a-z]{2}$/.test(hint) ? hint : undefined;
 }
 export async function transcribeDirect(fetcher: DirectFetch, profile: string, key: string, samples: Int16Array, language: string | undefined, signal: AbortSignal, onPartial?: (text: string) => void, options: TranscribeOptions = {}): Promise<string> {
-  if (profile === "soniox") return sonioxTranscribe(key, samples, language, signal, onPartial);
+  const languages = options.languages ?? speechLanguagesFromLocale(language);
+  if (profile === "soniox") return sonioxTranscribe(key, samples, languages, signal, onPartial);
   const wav = pcmWav(samples);
   if (profile === "deepgram") {
-    // No language was ever sent here, so Deepgram uses its default (English) whatever the locale. "auto" asks
-    // for nova-3 multilingual code-switching instead; other locales keep the request as it was.
-    const response = await directFetch(fetcher, `https://api.deepgram.com/v1/listen?model=nova-3&smart_format=true${isAutoSpeechLanguage(language) ? "&language=multi" : ""}`, {
+    // English alone keeps the request as it always was (Deepgram's default language). Anything else, several
+    // languages or none, asks for nova-3 multilingual code-switching: a single-language code per language is
+    // not sent because which codes nova-3 accepts is not established here.
+    const mode = deepgramLanguage(languages);
+    const response = await directFetch(fetcher, `https://api.deepgram.com/v1/listen?model=nova-3&smart_format=true${mode ? `&language=${mode}` : ""}`, {
       method: "POST", headers: { Authorization: `Token ${key}`, "Content-Type": "audio/wav" }, body: new Blob([wav], { type: "audio/wav" }), signal,
     }, "Deepgram");
     const result = await response.json();
@@ -292,8 +313,8 @@ export async function transcribeDirect(fetcher: DirectFetch, profile: string, ke
     const prompt = options.prompt?.replace(/\s+/g, " ").trim().slice(-200);
     if (prompt) body.append("prompt", prompt);
   } else {
-    // "auto" sends no language: the model detects it per request.
-    const hint = speechLanguageHint(language);
+    // One language: pinned (ISO 639-1). Several or none: no language field, the model detects it per request.
+    const hint = uploadLanguageCode(languages);
     if (hint) body.append("language", hint);
   }
   const response = await directFetch(fetcher, `${OPENAI_BASE}/audio/transcriptions`, { method: "POST", headers: { Authorization: `Bearer ${key}` }, body, signal }, "OpenAI transcription");
@@ -401,9 +422,9 @@ export async function* answerDirect(fetcher: DirectFetch, key: string, profile: 
     } catch { /* host callback isolation */ }
   } finally { await reader.cancel().catch(() => undefined); reader.releaseLock(); }
 }
-function sonioxTranscribe(key: string, samples: Int16Array, language: string | undefined, signal: AbortSignal, onPartial?: (text: string) => void): Promise<string> {
+function sonioxTranscribe(key: string, samples: Int16Array, languages: readonly string[], signal: AbortSignal, onPartial?: (text: string) => void): Promise<string> {
   return new Promise((resolve, reject) => {
-    const socket = new WebSocket("wss://stt-rt.soniox.com/transcribe-websocket");
+    const socket = new WebSocket("wss://stt-rt.soniox.com/transcribe-websocket", ["soniox-api-key", key]);
     let text = "", settled = false, timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (error?: Error) => {
       if (settled) return; settled = true; clearTimeout(timer); signal.removeEventListener("abort", abort);
@@ -413,9 +434,9 @@ function sonioxTranscribe(key: string, samples: Int16Array, language: string | u
     if (signal.aborted) { abort(); return; }
     signal.addEventListener("abort", abort, { once: true });
     socket.onopen = () => {
-      socket.send(JSON.stringify({ api_key: key, model: "stt-rt-v5", audio_format: "pcm_s16le", sample_rate: 16000, num_channels: 1, enable_endpoint_detection: true,
-        // "auto" sends no hints: Soniox then identifies the language itself, including within one sentence.
-        ...(language && !isAutoSpeechLanguage(language) ? { language_hints: [language.split(/[-_]/)[0]] } : {}) }));
+      socket.send(JSON.stringify({ model: "stt-rt-v6", audio_format: "pcm_s16le", sample_rate: 16000, num_channels: 1, enable_endpoint_detection: true,
+        // No language selected sends no hints: Soniox then identifies the language itself, including within one sentence.
+        ...(sonioxLanguageHints(languages).length ? { language_hints: sonioxLanguageHints(languages) } : {}) }));
       const pcm = pcmWav(samples).subarray(44);
       let offset = 0;
       const send = () => {

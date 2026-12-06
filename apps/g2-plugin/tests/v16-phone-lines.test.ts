@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import type { CopilotSuggestion } from "@helix/conversation-sdk";
 import { DEFAULT_CONFIG, speechLocale } from "../src/config";
 import { ConversationPresentation } from "../src/presentation";
-import { companionMarkup, panelSignature, speechLanguageFields, suggestionGroups, withSaidLines } from "../src/ui";
+import { companionMarkup, panelSignature, suggestionGroups, withSaidLines } from "../src/ui";
 
 const at = "2026-11-23T10:00:00.000Z";
 const uiSource = readFileSync(new URL("../src/ui.ts", import.meta.url), "utf8");
@@ -105,21 +105,20 @@ describe("v0.16 presentation: lines to say", () => {
   });
 });
 
-describe("v0.16 Setup: speech language", () => {
+describe("v0.16 Setup: speech language (a language list since v0.16.1)", () => {
   const markup = companionMarkup();
-  it("has a mixed-languages switch beside the speech language", () => {
-    expect(markup).toContain('id="speech-mixed"');
-    expect(markup).toContain("Mixed languages (do not assume English)");
-    expect(markup).toMatch(/<label for="locale">Speech language/u);
+  it("the mixed-languages switch and the single language field are gone; languages are ticked from a list", () => {
+    expect(markup).not.toContain('id="speech-mixed"');
+    expect(markup).not.toContain('id="locale"');
+    expect(markup).toContain('id="speech-languages"');
+    expect(markup).toContain('data-speech-language="en"');
+    expect(markup).toContain('data-speech-language="zh-CN"');
   });
 
-  it("maps the saved locale to the switch and back", () => {
-    expect(speechLanguageFields({ locale: "auto" })).toEqual({ mixed: true, language: DEFAULT_CONFIG.locale });
-    expect(speechLanguageFields({ locale: "zh-CN" })).toEqual({ mixed: false, language: "zh-CN" });
-    expect(speechLanguageFields({ locale: "en" })).toEqual({ mixed: false, language: "en" });
+  it("the locale still mirrors the choice for the session protocol", () => {
     expect(speechLocale(true, "zh-CN")).toBe("auto");
     expect(speechLocale(false, "zh-CN")).toBe("zh-CN");
-    // Fix pass: the form stores both the locale and the language kept behind the switch (speechLanguageSettings).
-    expect(uiSource).toContain('speechLanguageSettings(this.input("speech-mixed").checked, this.input("locale").value)');
+    expect(uiSource).toContain("speechLanguageSettings(this.checkedSpeechLanguages())");
+    expect(DEFAULT_CONFIG.locale).toBe("en");
   });
 });

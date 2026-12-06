@@ -1,4 +1,5 @@
-import { contextAskScope, sessionRecap, type CleanupReason, type HistoryCleanupProposal, type HistoryEntry, type HistoryRemoveScope, type HistorySession, type RetrievedMemory } from "@helix/conversation-sdk";
+import { contextAskScope, savedCue, sessionRecap, type CleanupReason, type HistoryCleanupProposal, type HistoryEntry, type HistoryRemoveScope, type HistorySession, type RetrievedMemory, type SavedCue } from "@helix/conversation-sdk";
+import { CUE_TAG } from "./glasses-hud";
 import type { G2ConversationController, HistoryState } from "./controller";
 import { icon, type IconName } from "./pixel-art";
 import { browserTransferEnv, exportFile } from "./file-transfer";
@@ -365,6 +366,16 @@ export function sessionCues(entries: readonly HistoryEntry[]): SessionCue[] {
     }
   }
   return cues;
+}
+
+/** v0.17 live cues saved with a session, oldest first (kind "cue" entries; sessions saved before v0.17 have none). */
+export function sessionLiveCues(entries: readonly HistoryEntry[]): SavedCue[] {
+  return entries.flatMap(entry => { const cue = savedCue(entry); return cue?.title ? [cue] : []; });
+}
+/** "2:41 PM · web search · gpt-6.1-terra · 3.2 s · helix-cues-v2": when it was said and where the card came from. */
+export function liveCueMeta(cue: SavedCue): string {
+  return [cue.spokenAt ? formatSessionTime(cue.spokenAt) : "", cue.grounded === "web" ? "web search" : cue.grounded === "model" ? "model knowledge" : "",
+    cue.model ?? "", cue.latencyMs === undefined ? "" : `${(cue.latencyMs / 1000).toFixed(1)} s`, cue.promptVersion ?? ""].filter(Boolean).join(" · ");
 }
 
 /** v0.11 mindmap: the session as a two-level tree (pure, built from what is saved; no model call). */
@@ -893,7 +904,23 @@ export class HistoryPanel {
       if (lines.some(line => line.kind === "speech")) pane.append(generate(hasKnowledge ? "Regenerate summary" : "Generate summary"));
     } else if (this.detailTab === "cues") {
       // What Helix told you: answers (with their question), checks, and the concepts it explained.
-      const cues = sessionCues(entries);
+      const cues = sessionCues(entries), liveCues = sessionLiveCues(entries);
+      if (liveCues.length) {
+        // v0.17: the live cues that were delivered, with what was said, the sources and where each card came from.
+        const list = element("ol", undefined, "cue-list");
+        for (const cue of liveCues) {
+          const row = element("li", undefined, `cue cue-live${cue.type ? ` cue-${cue.type}` : ""}`);
+          row.append(element("span", (cue.type && CUE_TAG[cue.type]) || "Cue", "cue-kind"), element("p", cue.title, "cue-text cue-title"));
+          if (cue.body) row.append(element("p", cue.body, "cue-text"));
+          if (cue.trigger) row.append(element("p", `${cue.speaker ? `${cue.speaker}: ` : ""}“${cue.trigger}”`, "cue-question"));
+          const links = cue.sources.flatMap(source => { const link = sourceLink(source); return link ? [link] : []; });
+          if (links.length) { const sources = element("p", undefined, "cue-sources"); links.forEach((link, index) => { if (index) sources.append(" · "); sources.append(link); }); row.append(sources); }
+          const meta = liveCueMeta(cue);
+          if (meta) row.append(element("p", meta, "field-note cue-meta"));
+          list.append(row);
+        }
+        section("Live cues", "bulb").append(list);
+      }
       if (cues.length) {
         const list = element("ol", undefined, "cue-list");
         for (const cue of cues) {
@@ -913,7 +940,7 @@ export class HistoryPanel {
         for (const concept of knowledge.concepts) list.append(element("dt", concept.term), element("dd", concept.explanation || "—"));
         section("Concepts", "bulb").append(list);
       }
-      if (!cues.length && !knowledge.concepts.length) pane.append(element("p", "Helix gave no answers, checks or concept cards in this session.", "field-note"));
+      if (!cues.length && !liveCues.length && !knowledge.concepts.length) pane.append(element("p", "Helix gave no answers, cues, checks or concept cards in this session.", "field-note"));
     } else if (this.detailTab === "transcript") {
       const transcript = section("Transcript", "bubble");
       if (!lines.length) transcript.append(element("p", "No transcript lines.", "field-note"));

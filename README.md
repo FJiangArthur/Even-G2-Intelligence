@@ -98,7 +98,7 @@ There are nine modes in the picker. Every mode's system prompt is editable in Se
 
 ## Providers
 
-Each key is sent only to its own provider's fixed URL. Every origin below is listed in the plugin's network whitelist (`apps/g2-plugin/app.json`).
+Each key is sent only to its own provider's fixed URL. Every origin below is listed in the plugin's network whitelist (`apps/g2-plugin/app.json`). The whitelist also holds the fixed local addresses of the optional [Mac audio tap](docs/AUDIO_TAP.md), which no key is ever sent to.
 
 **Answers and copilot** (Setup → Models → Answer provider)
 
@@ -118,7 +118,17 @@ Each key is sent only to its own provider's fixed URL. Every origin below is lis
 |---|---|
 | OpenAI | Realtime `gpt-live-transcribe`, `gpt-transcribe`, `gpt-4o-mini-transcribe`, `whisper-1` |
 | Deepgram | `nova-3` |
-| Soniox | `stt-rt-v5` |
+| Soniox | `stt-rt-v6` (streaming) |
+
+**Speech recognition** (Setup → Speech recognition)
+
+- **Languages spoken in your conversations.** Tick every language you speak, for example English and Chinese (Mandarin). The list tells the recogniser what to expect, including switches inside a sentence. With one language ticked, speech in any other language may be written wrongly or left out. With none ticked, no hint is sent and recognition follows whatever is spoken. On first run the list is the phone's languages plus English.
+- **How each transcription choice uses the list.** OpenAI Realtime receives the whole list. `whisper-1` and `gpt-4o-mini-transcribe` take one language at most, so with several ticked they detect the language of each segment. `gpt-transcribe` takes no language setting. Deepgram is asked for English alone, or for its multilingual mode otherwise. Soniox receives the list as hints.
+- **Accuracy** (OpenAI Realtime). Fast shows words soonest. Balanced and Accurate let the model wait longer before it writes; OpenAI says this can improve accuracy at the cost of latency. If OpenAI rejects the setting, Helix drops it and keeps transcribing.
+- **Soniox** streams the whole conversation over one connection: words appear as they are spoken, the ticked languages are sent as hints, and Accuracy sets how long a pause ends a sentence (0.8, 1.2 or 2 seconds). It needs a Soniox key; no OpenAI key is used for transcription.
+- **Noise reduction** (OpenAI Realtime). Far-field by default, for the glasses microphones in a room; Near-field or Off can be chosen.
+- **Spelling hints** (OpenAI Realtime). Names from the People tab and terms explained in the current conversation are sent with the audio, at most 40 short terms. A switch turns this off.
+- **Pause the audio upload during silence** (OpenAI Realtime). On by default. Turn it off to send everything if the start of sentences or a quiet speaker goes missing.
 
 Things to know before you pick a non-OpenAI answer provider:
 
@@ -198,7 +208,8 @@ The History tab is the record of your conversations. Everything in it is stored 
 - **One key, one destination.** Every key is sent only to its own provider's fixed URL. A DeepSeek, Qwen, Zhipu or Moonshot key joins a session only when that provider is selected for answers. An OpenAI key, once entered, is available to every session for the OpenAI-only features (web-search fallback, knowledge base, OpenAI transcription), and still goes only to OpenAI.
 - **Where your conversation goes.** Audio goes to the transcription provider you select. Transcript text and questions go to the answer provider. Short candidate claims go to the search provider when fact checks are on. A PDF goes to OpenAI only if you choose the OpenAI parser.
 - **What stays on the phone.** Saved sessions, notes and parsed PDF text, unless you export them, send them to Omi, or sync them to your own OpenAI vector store.
-- **Diagnostics** contain lifecycle events, control names and timings. No keys, no transcripts.
+- **Spelling hints.** With OpenAI Realtime transcription, names from the People tab and terms explained in the current conversation are sent to OpenAI with the audio so names are spelled correctly. Setup → Speech recognition has a switch for it.
+- **Diagnostics** contain lifecycle events, control names, timings and speech-recognition counters (seconds of audio, numbers of turns, latencies, sound levels). No keys, no transcripts.
 
 Report security problems privately: see [SECURITY.md](SECURITY.md).
 
@@ -294,8 +305,10 @@ What is not verified yet:
 
 - **Real G2 hardware for 0.13.** The ambient display, pop-up readability without the frame, gesture delivery from the blank page and the wake/hide page swap have not been accepted on glasses. Simulator success is not hardware acceptance, and earlier releases had open issues on real glasses (see [CHANGELOG.md](CHANGELOG.md) for what was measured where).
 - **Live calls to DeepSeek, Qwen, Zhipu and Moonshot**, and whether the Even app's WebView reaches their origins (whitelist, CORS, streaming).
+- **The Mac audio tap on a phone.** Call audio captured on a Mac and sent to the plugin over the local network (Setup → Audio source). Tested with synthetic audio only; whether the Even app's WebView allows the local `ws://` connection it needs is unknown. See the device-only gates in [docs/AUDIO_TAP.md](docs/AUDIO_TAP.md).
 - **File picker, share sheet and clipboard** inside the Even app's WebView, and pdf.js on a phone.
 - **Live OpenAI PDF parsing and Omi automatic import** with real accounts.
+- **Mixed-language recognition (0.16.1).** The language list, the accuracy, noise-reduction and spelling-hint options and the handling of a rejected option were tested against fake providers only. Whether they improve recognition of a real conversation, and which options OpenAI accepts for `gpt-live-transcribe`, is not confirmed.
 - **Notes mode with a live model.** The prompts that capture to-dos and notes were tested with mocked replies only. Spoken to-do commands are pattern matches on the transcript: a transcription error can hide a command, and an ordinary sentence that starts like one can change the list.
 - **The end-of-session summary with a live model**, and the History page (cards, in-page confirmation, one-page scrolling) inside the Even app's WebView.
 
@@ -331,6 +344,8 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) first. `main` is protected, so changes l
 | [docs/PIXEL_GESTURES.md](docs/PIXEL_GESTURES.md) | Ambient display, pop-ups, gestures, the woken HUD |
 | [docs/PROVIDERS_AND_SEARCH.md](docs/PROVIDERS_AND_SEARCH.md) | Answer providers, news-backed checks, answer length |
 | [docs/MEMORY_GUIDE.md](docs/MEMORY_GUIDE.md) | History, Omi, notes, PDFs, local memory |
+| [docs/AUDIO_TAP.md](docs/AUDIO_TAP.md) | Mac audio tap: calls taken on a Mac with headphones (untested on a phone) |
+| [docs/CUES.md](docs/CUES.md) | Live cues: what a cue is, the pipeline, the pop-up policy and the replay evaluator (not run against a live model) |
 | [docs/G2_DEPLOYMENT.md](docs/G2_DEPLOYMENT.md) | Packaging and installing a private build |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | The phone-only design and its safety rules |
 | [CHANGELOG.md](CHANGELOG.md) | Release notes, with where each measurement came from |

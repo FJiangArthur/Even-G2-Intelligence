@@ -1,4 +1,4 @@
-import type { KnowledgeSource } from "./copilot-types.js";
+import { CUE_TYPES, type Citation, type CopilotCue, type CueType, type KnowledgeSource } from "./copilot-types.js";
 import { CJK_CHAR, RetrievalCancelled, RetrievalIndex, bounded, knowledgeEntrySession, normalize, retrievalClock, runNow, runSliced, terms, yieldToHost, type RetrievalOptions, type RetrievalTiming } from "./history-retrieval.js";
 import { MAX_SESSION_NOTES, MAX_TODOS, cleanSessionNotes, cleanTodos, sameTodoText, type SessionNote, type TodoItem } from "./todo-list.js";
 
@@ -50,9 +50,58 @@ export interface PersonAggregate {
 export interface SourceStats { sessions: number; entries: number; lastUpdated?: string }
 export type KnowledgeStats = Record<KnowledgeSource, SourceStats>;
 export interface HistoryEntry {
-  id: string; sessionId: string; kind: "transcript" | "question" | "answer" | "fact-check";
+  /** "cue" (v0.17): a live cue that was delivered in the session; see cueHistoryEntry. */
+  id: string; sessionId: string; kind: "transcript" | "question" | "answer" | "fact-check" | "cue";
   text: string; occurredAt: string; speaker?: string; metadata?: Record<string, string>;
   sources?: { url: string; title: string }[];
+}
+/** A live cue as History shows it, read back from a kind "cue" entry. Absent fields were not stored (e.g. a cue imported from a note). */
+export interface SavedCue {
+  readonly type?: CueType; readonly title: string; readonly body: string;
+  /** The spoken words that triggered it, and who said them. */
+  readonly trigger?: string; readonly speaker?: string;
+  readonly grounded?: "web" | "model"; readonly model?: string; readonly promptVersion?: string;
+  /** ISO time the trigger was spoken, and spoken -> shown in ms. */
+  readonly spokenAt?: string; readonly latencyMs?: number;
+  readonly transcriptId?: string;
+  readonly sources: readonly { readonly url: string; readonly title: string }[];
+}
+const cueLine = (value: string, max: number) => value.replace(/[\u0000-\u001f\u007f]+/gu, " ").replace(/\s+/g, " ").trim().slice(0, max).trim();
+/**
+ * v0.17: the history entry of a delivered live cue. text = "title\nbody" (like a fact check's
+ * "claim\nsummary"); type, trigger, speaker, grounding, model, prompt version, spoken time and latency
+ * are provenance metadata; web sources are the entry's sources. Bounded: at most ~2 KB per cue.
+ */
+export function cueHistoryEntry(sessionId: string, cue: CopilotCue, occurredAt: string = cue.createdAt): HistoryEntry {
+  const title = cueLine(cue.title, 200), body = cueLine(cue.body ?? "", 600), trigger = cueLine(cue.trigger ?? "", 400), speaker = cueLine(cue.speaker ?? "", 40);
+  const spoken = Number.isFinite(cue.spokenAt) ? new Date(cue.spokenAt) : undefined;
+  const metadata: Record<string, string> = { cueType: cue.type, grounded: cue.grounded === "web" ? "web" : "model" };
+  if (trigger) metadata.trigger = trigger;
+  if (speaker) metadata.triggerSpeaker = speaker;
+  if (cue.model) metadata.model = cueLine(cue.model, 100);
+  if (cue.promptVersion) metadata.promptVersion = cueLine(cue.promptVersion, 100);
+  if (spoken && !Number.isNaN(spoken.getTime())) metadata.spokenAt = spoken.toISOString();
+  if (Number.isFinite(cue.latencyMs)) metadata.latencyMs = String(Math.max(0, Math.round(cue.latencyMs)));
+  if (cue.transcriptId) metadata.transcriptId = cueLine(cue.transcriptId, 100);
+  const sources = (cue.sources ?? []).slice(0, 5).flatMap((source: Citation) => safeUrl(source.url) ? [{ url: source.url, title: cueLine(source.title ?? "", 200) }] : []);
+  return { id: `${sessionId}:cue:${cue.id}`, sessionId, kind: "cue", text: body ? `${title}\n${body}` : title, occurredAt, speaker: "Helix", metadata, ...(sources.length ? { sources } : {}) };
+}
+/** Reads a kind "cue" entry back. Undefined for any other entry. */
+export function savedCue(entry: HistoryEntry): SavedCue | undefined {
+  if (entry.kind !== "cue") return undefined;
+  const [title = "", ...rest] = entry.text.split("\n"), meta = entry.metadata ?? {};
+  const latency = Number(meta.latencyMs);
+  return {
+    ...((CUE_TYPES as readonly string[]).includes(meta.cueType ?? "") ? { type: meta.cueType as CueType } : {}),
+    title: title.trim(), body: rest.join(" ").replace(/\s+/g, " ").trim(),
+    ...(meta.trigger ? { trigger: meta.trigger } : {}), ...(meta.triggerSpeaker ? { speaker: meta.triggerSpeaker } : {}),
+    ...(meta.grounded === "web" || meta.grounded === "model" ? { grounded: meta.grounded } : {}),
+    ...(meta.model ? { model: meta.model } : {}), ...(meta.promptVersion ? { promptVersion: meta.promptVersion } : {}),
+    ...(meta.spokenAt && Number.isFinite(Date.parse(meta.spokenAt)) ? { spokenAt: meta.spokenAt } : {}),
+    ...(meta.latencyMs !== undefined && Number.isFinite(latency) && latency >= 0 ? { latencyMs: latency } : {}),
+    ...(meta.transcriptId ? { transcriptId: meta.transcriptId } : {}),
+    sources: (entry.sources ?? []).map(source => ({ url: source.url, title: source.title })),
+  };
 }
 export interface RetrievedMemory { entry: HistoryEntry; session: HistorySession; score: number }
 /**
@@ -149,7 +198,11 @@ function indexShare(session: HistorySession): number {
 }
 interface Snapshot { version: 1; sessions: HistorySession[]; entries: HistoryEntry[] }
 // Only provenance belongs here. Arbitrary provider payloads, headers and credential fields do not.
-const METADATA_KEYS = new Set(["model", "provider", "endpoint", "promptVersion", "prompt_version", "latencyMs", "latency_ms", "noteId", "origin", "omiConversationId", "omiSegmentId", "speakerId", "startSeconds", "endSeconds", "language", "status", "checkedAt", "section", "partial"]);
+const METADATA_KEYS = new Set(["model", "provider", "endpoint", "promptVersion", "prompt_version", "latencyMs", "latency_ms", "noteId", "origin", "omiConversationId", "omiSegmentId", "speakerId", "startSeconds", "endSeconds", "language", "status", "checkedAt", "section", "partial",
+  // v0.17 live cue provenance (kind "cue").
+  "cueType", "trigger", "triggerSpeaker", "grounded", "spokenAt", "transcriptId"]);
+/** Entry kinds this version reads. An archive written before v0.17 simply has no "cue" entries. */
+const ENTRY_KINDS: readonly string[] = ["transcript", "question", "answer", "fact-check", "cue"];
 export const KNOWLEDGE_SOURCES: readonly KnowledgeSource[] = Object.freeze(["helix", "omi", "obsidian"]);
 const KNOWLEDGE_KEYS = ["summary", "keyFacts", "people", "concepts", "tags"] as const;
 const MAX_KNOWLEDGE_ITEMS = 20, MAX_KNOWLEDGE_CHARS = 500;
@@ -258,7 +311,7 @@ function cleanSession(value: unknown): HistorySession {
   return { id: value.id, source: value.source as KnowledgeSource, title: value.title, startedAt: value.startedAt, updatedAt: value.updatedAt, ...cleanKnowledge(value), ...cleanNotebook(value), ...cleanRecap(value) };
 }
 function cleanEntry(value: unknown): HistoryEntry {
-  if (!record(value) || !string(value.id) || !string(value.sessionId) || typeof value.kind !== "string" || !["transcript", "question", "answer", "fact-check"].includes(value.kind) || !string(value.text) || !date(value.occurredAt)) throw invalid();
+  if (!record(value) || !string(value.id) || !string(value.sessionId) || typeof value.kind !== "string" || !ENTRY_KINDS.includes(value.kind) || !string(value.text) || !date(value.occurredAt)) throw invalid();
   const result: HistoryEntry = { id: value.id, sessionId: value.sessionId, kind: value.kind as HistoryEntry["kind"], text: value.text, occurredAt: value.occurredAt };
   if (string(value.speaker)) result.speaker = value.speaker;
   if (record(value.metadata)) {

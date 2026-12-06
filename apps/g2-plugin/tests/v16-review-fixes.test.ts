@@ -1,10 +1,9 @@
 /** v0.16 fix pass (phone side): base prompt default and its migration, and the language kept behind "Mixed languages". */
 import { describe, expect, it, vi } from "vitest";
 import {
-  DEFAULT_CONFIG, LEGACY_DEFAULT_INSTRUCTIONS, loadPersistedConfig, normalizePluginConfig, serializePersistedConfig, shownSpeechLanguage, speechLanguageSettings,
+  DEFAULT_CONFIG, LEGACY_DEFAULT_INSTRUCTIONS, loadPersistedConfig, normalizePluginConfig, serializePersistedConfig, speechLanguageSettings, spokenLanguages,
   type SessionFormState,
 } from "../src/config";
-import { speechLanguageFields } from "../src/ui";
 
 const form: SessionFormState = { ...DEFAULT_CONFIG, accessToken: "", openaiApiKey: "", deepgramApiKey: "", sonioxApiKey: "", omiApiKey: "", saveApiKeysOnPhone: false };
 
@@ -36,38 +35,30 @@ describe("base prompt (v0.16)", () => {
   });
 });
 
-describe("the language behind Mixed languages", () => {
-  it("turning the switch on keeps the language that was set", () => {
-    expect(speechLanguageSettings(true, "zh-CN")).toEqual({ locale: "auto", speechLanguage: "zh-CN" });
-    expect(speechLanguageSettings(true, "")).toEqual({ locale: "auto" });
-    expect(speechLanguageSettings(true, "auto")).toEqual({ locale: "auto" });
-    expect(speechLanguageSettings(false, " ko ")).toEqual({ locale: "ko" });
-    expect(speechLanguageSettings(false, "")).toEqual({ locale: "en" });
+// v0.16.1: the "Mixed languages" switch and the language kept behind it became a list of spoken languages.
+describe("what v0.16.0 saved for Mixed languages (replaced by the language list in v0.16.1)", () => {
+  it("a list is stored with the locale that mirrors it", () => {
+    expect(speechLanguageSettings(["zh-CN", "en"])).toEqual({ locale: "zh-CN", speechLanguages: ["zh-CN", "en"] });
+    expect(speechLanguageSettings([])).toEqual({ locale: "auto", speechLanguages: [] });
+    expect(speechLanguageSettings([" ko ", "auto", "ko-KR"])).toEqual({ locale: "ko", speechLanguages: ["ko"] });
   });
-  it("on, save, load, off: the user is back on their own language, not English", () => {
-    // zh-CN is set; the user turns Mixed languages on and the form is saved.
-    const saved = JSON.parse(serializePersistedConfig({ ...form, ...speechLanguageSettings(true, "zh-CN") })) as Record<string, unknown>;
-    expect(saved).toMatchObject({ locale: "auto", speechLanguage: "zh-CN" });
-    const loaded = normalizePluginConfig(saved);
-    expect(loaded).toMatchObject({ locale: "auto", speechLanguage: "zh-CN" });
-    // The Setup field shows it (disabled) while mixed is on.
-    expect(speechLanguageFields(loaded)).toEqual({ mixed: true, language: "zh-CN" });
-    expect(shownSpeechLanguage(loaded)).toBe("zh-CN");
-    // Switch off: the field's value is stored as the locale again.
-    const { speechLanguage: _kept, ...rest } = loaded;
-    const off = normalizePluginConfig({ ...rest, ...speechLanguageSettings(false, speechLanguageFields(loaded).language) });
-    expect(off.locale).toBe("zh-CN");
-    expect("speechLanguage" in off).toBe(false);
+  it("mixed on with a kept language loads as no hint, exactly what it did; the kept field is not written again", () => {
+    const loaded = normalizePluginConfig({ ...DEFAULT_CONFIG, speechLanguages: undefined, locale: "auto", speechLanguage: "zh-CN" });
+    expect(loaded.locale).toBe("auto");
+    expect(spokenLanguages(loaded)).toEqual([]);
+    expect("speechLanguage" in loaded).toBe(false);
+    expect("speechLanguage" in JSON.parse(serializePersistedConfig({ ...form, ...loaded }))).toBe(false);
   });
-  it("the kept language is dropped when a single language is pinned, and never holds 'auto'", () => {
-    expect("speechLanguage" in normalizePluginConfig({ locale: "ko", speechLanguage: "zh-CN" })).toBe(false);
-    expect("speechLanguage" in normalizePluginConfig({ locale: "auto", speechLanguage: "AUTO" })).toBe(false);
-    expect("speechLanguage" in normalizePluginConfig({ locale: "auto", speechLanguage: 7 })).toBe(false);
-    expect(speechLanguageFields({ locale: "auto" })).toEqual({ mixed: true, language: "en" });
-    expect("speechLanguage" in DEFAULT_CONFIG).toBe(false);
+  it("save and load keep the list, an empty one included", () => {
+    for (const languages of [["en", "zh-CN", "yue"], [] as string[]]) {
+      const saved = JSON.parse(serializePersistedConfig({ ...form, ...speechLanguageSettings(languages) })) as Record<string, unknown>;
+      expect(saved.speechLanguages).toEqual(languages);
+      expect(spokenLanguages(normalizePluginConfig(saved, ["fr-FR"]))).toEqual(languages); // a saved list is never widened
+    }
   });
-  it("is checked for credentials like the other saved text", () => {
+  it("the list holds language tags only, so it cannot carry a credential", () => {
     const secret = ["sk", "proj", "abcdefghijklmnopqrstuvwxyz012345"].join("-");
-    expect(() => serializePersistedConfig({ ...form, locale: "auto", speechLanguage: secret })).toThrow("speechLanguage looks like a credential");
+    expect(JSON.parse(serializePersistedConfig({ ...form, speechLanguages: [secret, "en"] })).speechLanguages).toEqual(["en"]);
+    expect(() => serializePersistedConfig({ ...form, locale: secret })).toThrow("locale looks like a credential");
   });
 });

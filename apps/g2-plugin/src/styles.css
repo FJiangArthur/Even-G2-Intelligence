@@ -310,6 +310,9 @@ svg[shape-rendering] { image-rendering: pixelated; }
 .cue { display: grid; gap: 3px; padding: 8px 10px; background: var(--surface); box-shadow: 0 0 0 2px var(--line-soft); }
 .cue-kind { justify-self: start; padding: 0 5px; font-size: 10.5px; font-weight: 800; letter-spacing: 0.04em; text-transform: uppercase; color: var(--amber-text); box-shadow: 0 0 0 2px var(--amber-text); }
 .cue-check .cue-kind { color: var(--cyan); box-shadow: 0 0 0 2px var(--cyan); }
+.cue-title { font-weight: 700; }
+.cue-sources { font-size: 12.5px; overflow-wrap: anywhere; }
+.cue-live .cue-meta { margin: 0; }
 .cue-question { color: var(--ink-3); font-size: 12.5px; font-weight: 600; }
 .cue-text { font-size: 14px; line-height: 1.4; overflow-wrap: anywhere; }
 .mindmap { display: grid; gap: 0; padding: 4px 0; }
@@ -789,6 +792,7 @@ input:disabled { opacity: 0.55; }
 .provider-key-status:empty { display: none; }
 .provider-key-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .toggle-group { display: grid; gap: 6px; margin: 0; padding: 0; border: 0; min-width: 0; }
+.toggle-group.speech-languages { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 12px; }
 .toggle-group legend { margin-bottom: 6px; padding: 0; color: var(--ink-2); font-size: 13px; font-weight: 800; }
 .toggle { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 6px 4px; color: var(--ink); font-size: 14px; font-weight: 600; cursor: pointer; }
 .toggle span { display: grid; gap: 1px; }
@@ -1058,6 +1062,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 /* Setup → Test key */
 .key-test-row { display: flex; align-items: flex-start; gap: 10px; margin-top: 8px; }
 .key-test-row .button { flex: none; }
+/* v0.17 Mac audio tap (Setup → Audio source) */
+.tap-panel { display: grid; gap: 12px; }
+.tap-panel[hidden] { display: none; }
+.tap-panel .key-test-row { margin-top: 0; }
 .key-test-status { margin: 0; padding-top: 6px; }
 .key-test-status[data-state="ok"] { color: var(--lime); }
 .key-test-status[data-state="error"] { color: var(--rose); }

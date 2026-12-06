@@ -6,7 +6,8 @@ import { G2ConversationController, type G2BridgePort } from "../src/controller";
 import { GlassesHud, HUD_LINE_WIDTH, HUD_PANELS, HUD_RAIL_WIDTH, hudTextWidth } from "../src/glasses-hud";
 import { glassesMirrorModel } from "../src/glasses-mirror";
 import type { GlassesRenderBridge } from "../src/glasses-renderer";
-import { sessionCues, sessionMindmap } from "../src/history-panel";
+import { cleanTranscript, liveCueMeta, sessionCues, sessionLiveCues, sessionMindmap } from "../src/history-panel";
+import { cueHistoryEntry, cuePriority, type CopilotCue } from "@helix/conversation-sdk";
 import { ConversationPresentation } from "../src/presentation";
 
 class Bridge implements GlassesRenderBridge {
@@ -95,6 +96,22 @@ describe("v0.11 history: AI cues, mindmap, generated summary", () => {
     expect(map.children.map(branch => [branch.kind, branch.children])).toEqual([["summary", ["Chose the x86 box."]], ["facts", ["Budget $25,000"]],
       ["people", ["Elaine · Robotics"]], ["concepts", ["CDTF"]], ["questions", ["Is 16 GB enough?"]]]);
     expect(sessionMindmap({ ...session, summary: [], keyFacts: [], people: [], concepts: [] }, []).children).toEqual([]);
+  });
+  it("v0.17: live cues saved with the session are listed in AI cues with their provenance, and stay out of the transcript", () => {
+    // Synthetic cue. Spoken at a fixed local time so the clock label is stable.
+    const spokenAt = new Date(2026, 2, 2, 14, 41, 0).getTime();
+    const cue: CopilotCue = { id: "c1", type: "correct", title: "Tower is 330 m, not 500 m", body: "The tower stands about 330 m with its antennas. The spoken 500 m is well above that.",
+      trigger: "the tower is 500 meters tall", transcriptId: "t1", speaker: "Other speaker", spokenAt, createdAt: new Date(spokenAt + 3200).toISOString(), latencyMs: 3200,
+      grounded: "web", sources: [{ url: "https://example.org/tower", title: "Tower facts" }], priority: cuePriority("correct"), model: "gpt-6.1-terra", promptVersion: "helix-cues-v2" };
+    const saved = [...entries, cueHistoryEntry("s1", cue)];
+    const cues = sessionLiveCues(saved);
+    expect(cues).toHaveLength(1);
+    expect(cues[0]).toMatchObject({ type: "correct", title: cue.title, body: cue.body, trigger: cue.trigger, speaker: "Other speaker", grounded: "web", sources: [{ url: "https://example.org/tower", title: "Tower facts" }] });
+    expect(liveCueMeta(cues[0]!)).toMatch(/^2:41\s?(?:PM|pm)? · web search · gpt-6\.1-terra · 3\.2 s · helix-cues-v2$|^14:41 · web search · gpt-6\.1-terra · 3\.2 s · helix-cues-v2$/u);
+    // Sessions saved before v0.17 have none; answers and checks are listed as before, and the transcript is unchanged.
+    expect(sessionLiveCues(entries)).toEqual([]);
+    expect(sessionCues(saved)).toEqual(sessionCues(entries));
+    expect(cleanTranscript(saved)).toEqual(cleanTranscript(entries));
   });
   it("summarizeSession sends the transcript once and returns bounded knowledge", async () => {
     const bodies: string[] = [];

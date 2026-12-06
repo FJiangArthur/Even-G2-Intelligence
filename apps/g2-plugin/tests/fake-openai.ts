@@ -3,7 +3,7 @@
  * Covers /audio/transcriptions, /responses (stream + JSON, json_schema, web_search),
  * /chat/completions (stream + JSON), /realtime/client_secrets and the realtime
  * transcription WebSocket. Outputs are computed from request content (never random)
- * so tests can assert on concepts, conflicts, asks and summaries.
+ * so tests can assert on concepts, conflicts, asks, live cues and summaries.
  *
  * It deliberately inspects body fields instead of assuming one request shape so it
  * keeps working while the SDK lanes evolve. Unknown paths return 404 and are recorded.
@@ -16,7 +16,7 @@ export type FakeRequestKind =
 /** What the fake decided the request was for (useful for assertions). */
 export type FakeIntent =
   | "transcription" | "client-secret" | "answer" | "insight" | "fact-check" | "copilot"
-  | "lookup" | "propose" | "verify" | "unknown";
+  | "lookup" | "propose" | "verify" | "cue" | "unknown";
 
 export interface FakeRecordedRequest {
   readonly url: string;
@@ -130,10 +130,13 @@ export const FAKE_GLOSSARY: Readonly<Record<string, string>> = Object.freeze({
 export interface FakeConcept { term: string; explanation: string }
 export interface FakeConflict { earlier: string; later: string; explanation: string }
 export interface FakeAsk { kind: "lookup" | "propose" | "question"; topic: string; trigger: string }
+/** A live-cue candidate of the copilot pass (the SDK's `cues` schema item). needsWeb = the write stage searches and writes it. */
+export interface FakeCue { type: string; title: string; body: string; trigger: string; needsWeb: boolean; query: string; confident: boolean }
 export interface FakeAnalysis {
   concepts: FakeConcept[];
   conflicts: FakeConflict[];
   asks: FakeAsk[];
+  cues: FakeCue[];
   bullets: string[];
   keyFacts: string[];
   suggestions: { question: string; why: string }[];
@@ -184,6 +187,18 @@ export function analyzeConversation(raw: string): FakeAnalysis {
     asks.push({ kind: "question", topic: trigger.replace(/^I'?d like to hear about\s*/iu, "").replace(/[.]$/u, ""), trigger });
   }
 
+  // Live cues, from the same regex triggers as above. Availability needs the web (the write stage finishes it);
+  // two different amounts of money are arithmetic the model can state at once.
+  const cues: FakeCue[] = [];
+  const lookup = asks.find(ask => ask.kind === "lookup");
+  if (lookup) cues.push({ type: "background", title: "", body: "", trigger: lookup.trigger, needsWeb: true, query: lookup.topic, confident: false });
+  if (money.length >= 2) {
+    const first = Number(money[0]![0]), last = Number(money.at(-1)![0]), usd = (value: number) => `$${value.toLocaleString("en-US")}`;
+    cues.push({ type: "math", title: `${usd(first)} vs ${usd(last)}: ${usd(Math.abs(first - last))} apart`,
+      body: `The ${usd(last)} stated now is ${usd(Math.abs(first - last))} ${last < first ? "below" : "above"} the ${usd(first)} stated earlier.`,
+      trigger: money.at(-1)![1], needsWeb: false, query: "", confident: true });
+  }
+
   const all = sentences(text).filter(s => !/^[{[]/.test(s));
   const bullets = all.filter((_, i) => i % 3 === 0).slice(0, 6).map(s => s.slice(0, 140));
   if (!bullets.length) bullets.push("Conversation started.");
@@ -193,7 +208,7 @@ export function analyzeConversation(raw: string): FakeAnalysis {
     ...concepts.slice(0, 2).map(c => ({ question: `How exactly is ${c.term} used here?`, why: `${c.term} came up without a definition.` })),
   ].slice(0, 5);
   if (!suggestions.length) suggestions.push({ question: "What is the next concrete step and who owns it?", why: "No owner was stated yet." });
-  return { concepts, conflicts, asks, bullets, keyFacts, suggestions };
+  return { concepts, conflicts, asks, cues, bullets, keyFacts, suggestions };
 }
 
 /* ------------------------------------------------------------------ */
@@ -265,6 +280,10 @@ function classify(body: Record<string, unknown>, path: string): FakeIntent {
   const format = schemaFormat(body);
   const name = (format?.name ?? "").toLowerCase();
   const user = lastUserText(body).toLowerCase();
+  // The copilot pass names its schema; its instructions mention verifying and looking things up (live cues), which must not reclassify it.
+  if (/copilot/.test(name)) return "copilot";
+  // Live cue write stage: a web_search request without a schema whose instructions ask for one cue card.
+  if (!format && hasWebSearch(body) && /\bcue card\b/.test(instructions)) return "cue";
   if (/verif/.test(name) || /\bverif(?:y|ication)\b/.test(instructions)) return "verify";
   if (/lookup/.test(name) || (/\blook\s?up\b/.test(instructions) && hasWebSearch(body))) return "lookup";
   if (/propos/.test(name) || /\bpropos(?:e|ed|al)\b/.test(instructions)) return format && /copilot|summary|concept/.test(name) ? "copilot" : "propose";
@@ -311,6 +330,7 @@ export interface FillContext { analysis: FakeAnalysis; intent: FakeIntent; answe
 function arrayFor(key: string, ctx: FillContext): unknown[] {
   const k = key.toLowerCase();
   const a = ctx.analysis;
+  if (/^cues?$/.test(k)) return a.cues;
   if (/concept|term|glossary/.test(k)) return a.concepts;
   if (/conflict|contradiction|inconsisten/.test(k)) return a.conflicts;
   if (/suggest|follow/.test(k)) return a.suggestions;
@@ -391,6 +411,14 @@ function answerText(intent: FakeIntent, body: Record<string, unknown>, analysis:
     const raw = collectStrings(body.input ?? body.messages).join("\n");
     const claim = (() => { try { return String((JSON.parse(raw) as { claim?: unknown }).claim ?? request); } catch { return request; } })();
     return JSON.stringify({ status: "supported", summary: `Public sources are consistent with: ${claim.slice(0, 160)}` });
+  }
+  if (intent === "cue") {
+    // Input is the SDK's write-stage JSON: { trigger, type, draft, query, conversation, recentCues, today }.
+    const raw = collectStrings(body.input ?? body.messages).join("\n");
+    const input = (() => { try { return JSON.parse(raw) as { trigger?: unknown; query?: unknown }; } catch { return {}; } })();
+    if (!/lead time|hard to order|backorder|in stock|availability/iu.test(`${String(input.trigger ?? "")} ${String(input.query ?? "")}`)) return JSON.stringify({ none: true });
+    return JSON.stringify({ type: "background", title: "Jetson Orin modules list 12–16 week lead times",
+      body: "Example Distributor lists 12 to 16 weeks for Jetson Orin modules. Developer kits ship sooner but are allocation-limited." });
   }
   if (intent === "lookup" || (intent === "answer" && /lead time|hard to order/i.test(request))) {
     return "Jetson Orin modules currently list 12 to 16 week lead times at major distributors; developer kits ship sooner but are allocation-limited.";
@@ -672,7 +700,7 @@ export function createFakeOpenAI(options: FakeOpenAIOptions = {}): FakeOpenAI {
     const prefix = `${path}|${model}|${instructionsText(body).slice(0, 200)}`;
     const usage = usageFor(body, output, seenPrefixes.has(prefix), webSearch);
     seenPrefixes.add(prefix);
-    const sources = webSearch ? (intent === "lookup" ? LOOKUP_SOURCES : VERIFY_SOURCES) : [];
+    const sources = webSearch ? (intent === "lookup" || intent === "cue" ? LOOKUP_SOURCES : VERIFY_SOURCES) : [];
     const annotations = sources.map((s, i) => ({ type: "url_citation", url: s.url, title: s.title, start_index: 0, end_index: Math.min(output.length, 20 + i) }));
     const responseId = nextId("resp"), messageId = nextId("msg");
     const searchItem = webSearch ? [{ type: "web_search_call", id: nextId("ws"), status: "completed", action: { type: "search", query: ctx.analysis.asks[0]?.topic ?? ctx.target.slice(0, 80) } }] : [];

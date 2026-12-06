@@ -4,7 +4,10 @@ import {
   CONFIG_STORAGE_KEY,
   DEFAULT_CONFIG,
   DEFAULT_TRANSCRIPTION_PROVIDER,
+  applyModePreset,
   copilotSettingsFromConfig,
+  cueModelFromConfig,
+  cuesEnabled,
   PROVIDER_CREDENTIAL_STORAGE_KEY,
   clearPersistedProviderCredentials,
   loadPersistedConfig,
@@ -307,8 +310,9 @@ describe("plugin config safety", () => {
     expect(DEFAULT_CONFIG.model).toBe(DEFAULT_ANSWER_MODEL);
     expect(DEFAULT_CONFIG.transcriptionProvider).toBe("openai-realtime");
     // News-biased fact checks are on by default (the check lanes themselves stay opt-in); standard length sends nothing.
-    expect(copilotSettingsFromConfig(DEFAULT_CONFIG)).toEqual({ ...DEFAULT_COPILOT_SETTINGS, mode: "general", newsSearch: true });
-    expect(copilotSettingsFromConfig({ ...DEFAULT_CONFIG, newsSearch: false })).toEqual({ ...DEFAULT_COPILOT_SETTINGS, mode: "general" });
+    // v0.17: live cues are on by default and written by the default answer model.
+    expect(copilotSettingsFromConfig(DEFAULT_CONFIG)).toEqual({ ...DEFAULT_COPILOT_SETTINGS, mode: "general", newsSearch: true, cues: true, cueModel: DEFAULT_ANSWER_MODEL });
+    expect(copilotSettingsFromConfig({ ...DEFAULT_CONFIG, newsSearch: false, copilotCues: false })).toEqual({ ...DEFAULT_COPILOT_SETTINGS, mode: "general" });
     await expect(loadPersistedConfig({ getLocalStorage: async () => "", setLocalStorage: async () => true })).resolves.toMatchObject({ model: DEFAULT_ANSWER_MODEL, copilotModel: "gpt-6-luna" });
   });
 
@@ -324,6 +328,45 @@ describe("plugin config safety", () => {
     const store = { getLocalStorage: async (key: string) => values.get(key) ?? "", setLocalStorage: async (key: string, value: string) => { values.set(key, value); return true; } };
     await savePersistedConfig(store, { ...form, model: "gpt-6.2-nova-preview", transcriptionProvider: "openai-transcribe", copilotModel: "gpt-6.1-terra" });
     await expect(loadPersistedConfig(store)).resolves.toMatchObject({ model: "gpt-6.2-nova-preview", transcriptionProvider: "openai-transcribe", copilotModel: "gpt-6.1-terra", copilotConflicts: false, copilotWebGrounding: false });
+  });
+
+  it("live cues: on by default with the answer model, applied by mode presets, sent to the copilot only when on", () => {
+    expect(DEFAULT_CONFIG).toMatchObject({ copilotCues: true, cueModel: DEFAULT_ANSWER_MODEL });
+    expect(DEFAULT_ANSWER_MODEL).not.toBe(DEFAULT_COPILOT_SETTINGS.copilotModel); // the stronger model writes web-grounded cues
+    for (const mode of ["general", "technical", "interviewer", "negotiation", "learning"] as const) expect(applyModePreset(DEFAULT_CONFIG, mode).copilotCues).toBe(true);
+    for (const mode of ["partner", "passive", "notes"] as const) {
+      const config = applyModePreset(DEFAULT_CONFIG, mode);
+      expect(config.copilotCues).toBe(false);
+      expect(config.cueModel).toBe(DEFAULT_ANSWER_MODEL); // a mode switch keeps the models
+      expect(copilotSettingsFromConfig(config)).not.toHaveProperty("cues");
+      expect(copilotSettingsFromConfig(config)).not.toHaveProperty("cueModel");
+    }
+    // A manual switch after the mode switch wins until the next mode switch.
+    expect(copilotSettingsFromConfig({ ...applyModePreset(DEFAULT_CONFIG, "partner"), copilotCues: true, cueModel: "gpt-6.2-nova-preview" }))
+      .toMatchObject({ cues: true, cueModel: "gpt-6.2-nova-preview" });
+    expect(copilotSettingsFromConfig({ ...DEFAULT_CONFIG, cueModel: "  " })).toMatchObject({ cues: true, cueModel: DEFAULT_ANSWER_MODEL });
+    // A direct provider never receives another provider's model id.
+    const deepseek = copilotSettingsFromConfig({ ...DEFAULT_CONFIG, answerProvider: "deepseek" as never });
+    expect(deepseek.cues).toBe(true);
+    expect(deepseek.cueModel).not.toBe(DEFAULT_ANSWER_MODEL);
+    expect(cueModelFromConfig({ cueModel: "gpt-6.1-terra", answerProvider: "openai-compatible" })).toBe("gpt-6.1-terra");
+  });
+
+  it("live cues: configs stored before the switch existed follow their saved mode; stored choices and bad values are handled", async () => {
+    const load = (record: object) => loadPersistedConfig({ getLocalStorage: async () => JSON.stringify(record), setLocalStorage: async () => true });
+    await expect(load({ conversationMode: "technical" })).resolves.toMatchObject({ copilotCues: true, cueModel: DEFAULT_ANSWER_MODEL });
+    await expect(load({ conversationMode: "partner" })).resolves.toMatchObject({ copilotCues: false, cueModel: DEFAULT_ANSWER_MODEL });
+    await expect(load({ conversationMode: "notes", copilotCues: true })).resolves.toMatchObject({ copilotCues: true });
+    await expect(load({ conversationMode: "general", copilotCues: false, cueModel: "gpt-6-luna" })).resolves.toMatchObject({ copilotCues: false, cueModel: "gpt-6-luna" });
+    await expect(load({ copilotCues: "yes", cueModel: 7 })).resolves.toMatchObject({ copilotCues: true, cueModel: DEFAULT_ANSWER_MODEL });
+    expect(cuesEnabled({ conversationMode: "passive" })).toBe(false);
+    expect(cuesEnabled({ conversationMode: "passive", copilotCues: true })).toBe(true);
+    // The cue model is a persisted string like the other model ids: a pasted key is refused.
+    expect(() => serializePersistedConfig({ ...form, cueModel: "sk-proj-abcdefghijklmnopqrstuvwxyz012345" })).toThrow(/cueModel looks like a credential/u);
+    const values = new Map<string, string>();
+    const store = { getLocalStorage: async (key: string) => values.get(key) ?? "", setLocalStorage: async (key: string, value: string) => { values.set(key, value); return true; } };
+    await savePersistedConfig(store, { ...form, copilotCues: false, cueModel: "gpt-6.2-nova-preview" });
+    await expect(loadPersistedConfig(store)).resolves.toMatchObject({ copilotCues: false, cueModel: "gpt-6.2-nova-preview" });
   });
 
   it("sends the OpenAI key for realtime and gpt-transcribe profiles", () => {

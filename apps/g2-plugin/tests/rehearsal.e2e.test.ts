@@ -631,7 +631,8 @@ describe("E2E · controller.rehearse + presentation copilot snapshot (integrator
         stopRehearsal(): void; verify(target: string, id?: string): void;
       };
       await controller.initialize();
-      await controller.connect(form);
+      // Live cues off: the lookup / proposal lane these expectations describe (cues supersede it; see the next test).
+      await controller.connect({ ...form, copilotCues: false });
       const result = await controller.rehearse(script.id, 1000);
       expect(result).toMatchObject({ completed: true, lines: script.lines.length });
       await settle(events, script.lines.length);
@@ -664,6 +665,54 @@ describe("E2E · controller.rehearse + presentation copilot snapshot (integrator
       expect(controller.openHistorySession(session!.id)!.entries.filter(x => x.kind === "transcript")).toHaveLength(script.lines.length);
     });
   }
+
+  liveIf(HAS_REHEARSE && HAS_COPILOT_PRESENTATION && HAS_INJECT)("hardware-planning with live cues (the default): lookups arrive as finished cues, not as asks", async () => {
+    const fake = createFakeOpenAI();
+    const f = controllerFixture(options => new DirectConversationTransport({ ...options, fetch: fake.fetch }));
+    const controller = f.controller as unknown as G2ConversationController & { rehearse(scriptId: string, speed?: number): Promise<{ completed: boolean; lines: number }> };
+    await controller.initialize();
+    expect(form.copilotCues).toBe(true);
+    await controller.connect(form);
+    expect(f.presentation.snapshot().cuesEnabled).toBe(true);
+    const script = rehearsalScript("hardware-planning")!;
+    expect(await controller.rehearse(script.id, 1000)).toMatchObject({ completed: true });
+    await vi.waitFor(() => {
+      const cues = f.presentation.snapshot().cues ?? [];
+      // Arithmetic on what was said: written by the copilot pass itself, no search.
+      expect(cues.find(cue => cue.type === "math")).toMatchObject({ grounded: "model", sources: [], title: "$40,000 vs $25,000: $15,000 apart" });
+      // A lead time needs the web: the write stage searched and cited its pages.
+      for (const needle of script.expectations.lookups ?? []) {
+        const cue = cues.find(item => item.grounded === "web" && item.trigger.includes(needle));
+        expect(cue).toMatchObject({ type: "background", title: "Jetson Orin modules list 12–16 week lead times", model: form.cueModel });
+        expect(cue!.sources.length).toBeGreaterThan(0);
+      }
+    }, WAIT);
+    const snapshot = f.presentation.snapshot();
+    for (const cue of snapshot.cues ?? []) {
+      // Provenance travels with every cue: when it was heard, how long it took, which model and prompt wrote it.
+      expect(cue.spokenAt).toBeGreaterThan(0); expect(cue.latencyMs).toBeGreaterThanOrEqual(0);
+      expect(cue.model).toBeTruthy(); expect(cue.promptVersion).toBeTruthy(); expect(cue.priority).toBeGreaterThan(0);
+    }
+    // Cues supersede lookups and factual questions. Only a proposal (a reply the wearer could give) may still be raised.
+    expect(snapshot.asks.filter(ask => ask.kind !== "propose")).toHaveLength(0);
+    expect(snapshot.status).not.toBe("failed");
+    // The copilot pass asked for cues and, of the asks, only for proposals; the write stage ran on the cue model with web search.
+    const pass = fake.byIntent("copilot").at(-1)!;
+    const schema = JSON.stringify((pass.body.text as { format?: unknown } | undefined)?.format ?? pass.body.response_format ?? {});
+    expect(schema).toContain("\"cues\"");
+    expect(schema).toContain("\"enum\":[\"propose\"]");
+    expect(schema).not.toContain("\"lookup\"");
+    const writes = fake.byIntent("cue");
+    expect(writes.length).toBeGreaterThan(0);
+    for (const write of writes) { expect(write.webSearch).toBe(true); expect(write.body.model).toBe(form.cueModel); }
+    expect(fake.byIntent("lookup")).toHaveLength(0);
+    // A live mode switch applies the mode's preset: Partner turns cues off for the copilot and the glasses, Technical back on.
+    await controller.setMode("partner");
+    expect(f.presentation.snapshot().cuesEnabled).toBe(false);
+    await controller.setMode("technical");
+    expect(f.presentation.snapshot().cuesEnabled).toBe(true);
+    await controller.disconnect();
+  });
 
   liveIf(HAS_REHEARSE && HAS_INJECT)("stopRehearsal() ends a running rehearsal early", async () => {
     const fake = createFakeOpenAI();
