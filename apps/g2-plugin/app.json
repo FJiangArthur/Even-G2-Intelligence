@@ -2,9 +2,9 @@
   "package_id": "com.helix.g2conversation",
   "edition": "202601",
   "name": "Helix Conversation",
-  "version": "0.13.2",
-  "min_app_version": "2.2.9",
-  "min_sdk_version": "0.0.14",
+  "version": "0.17.1",
+  "min_app_version": "2.2.10",
+  "min_sdk_version": "0.0.16",
   "entrypoint": "index.html",
   "permissions": [
     {
@@ -17,7 +17,7 @@
     },
     {
       "name": "network",
-      "desc": "Connect directly from the phone to selected transcription, AI and optional Omi providers.",
+      "desc": "Connect directly from the phone to selected transcription, AI and optional Omi providers, and, only when Mac audio tap is selected in Setup, to the Helix Tap helper on your own Mac over the local network (helix-tap.local or this phone's Personal Hotspot).",
       "whitelist": [
         "https://api.openai.com",
         "wss://api.openai.com",
@@ -29,7 +29,21 @@
         "https://dashscope-intl.aliyuncs.com",
         "https://open.bigmodel.cn",
         "https://api.z.ai",
-        "https://api.moonshot.ai"
+        "https://api.moonshot.ai",
+        "ws://helix-tap.local:8787",
+        "ws://172.20.10.2:8787",
+        "ws://172.20.10.3:8787",
+        "ws://172.20.10.4:8787",
+        "ws://172.20.10.5:8787",
+        "ws://172.20.10.6:8787",
+        "ws://172.20.10.7:8787",
+        "ws://172.20.10.8:8787",
+        "ws://172.20.10.9:8787",
+        "ws://172.20.10.10:8787",
+        "ws://172.20.10.11:8787",
+        "ws://172.20.10.12:8787",
+        "ws://172.20.10.13:8787",
+        "ws://172.20.10.14:8787"
       ]
     }
   ],

@@ -3,13 +3,21 @@ import {
   DEFAULT_ANSWER_MODEL,
   DEFAULT_COPILOT_SETTINGS,
   DEFAULT_ANSWER_LENGTH,
+  DEFAULT_TRANSCRIPTION_ACCURACY,
+  DEFAULT_TRANSCRIPTION_NOISE_REDUCTION,
   answerProviderInfo,
   cleanAnswerLength,
+  cleanSpeechLanguages,
+  cleanTranscriptionAccuracy,
+  cleanTranscriptionNoiseReduction,
   modeProfile,
   normalizeSessionStartCredentials,
+  providerModel,
   type AnswerLength,
   type CopilotSettings,
   type SessionStartCredentials,
+  type TranscriptionAccuracy,
+  type TranscriptionNoiseReduction,
 } from "@helix/conversation-sdk";
 
 export const CONFIG_STORAGE_KEY = "helix.g2.plugin.config.v1";
@@ -62,7 +70,24 @@ export interface PluginConfig {
   readonly promptId: string;
   readonly promptVersion: string;
   readonly instructions: string;
+  /**
+   * The first spoken language, or "auto" when none is selected. Kept for the session protocol and for
+   * versions before 0.16.1, which read only this; `speechLanguages` is what speech recognition uses.
+   */
   readonly locale: string;
+  /**
+   * v0.16.1: the languages spoken in the wearer's conversations, as tags ("en", "zh-CN", "yue"). Empty means
+   * no language hint. Optional so older literals stay valid; absent = the one language of `locale`.
+   */
+  readonly speechLanguages?: readonly string[];
+  /** v0.16.1 realtime transcription: how long the model may wait before writing words. Absent = fast. */
+  readonly speechAccuracy?: TranscriptionAccuracy;
+  /** v0.16.1 realtime transcription: provider-side noise reduction. Absent = far-field. */
+  readonly speechNoiseReduction?: TranscriptionNoiseReduction;
+  /** v0.16.1: names from People and terms of the conversation go to the transcription provider as spelling hints. Absent = on. */
+  readonly speechKeywords?: boolean;
+  /** v0.16.1 realtime transcription: stop sending audio during silence (the v0.12.1 idle gate). Absent = on. */
+  readonly speechSilenceGate?: boolean;
   readonly maxResponseSentences: number;
   readonly conversationMode: ConversationMode;
   readonly responseStrategy: ResponseStrategy;
@@ -93,6 +118,10 @@ export interface PluginConfig {
   readonly answerLength?: AnswerLength;
   /** Fact checks prefer the latest news and show dated sources. Absent = on. */
   readonly newsSearch?: boolean;
+  /** v0.17 live cues. Optional so older literals stay valid; absent = what the conversation mode presets. */
+  readonly copilotCues?: boolean;
+  /** Model that writes web-grounded cues. Absent = the default answer model. */
+  readonly cueModel?: string;
 }
 
 export interface SessionFormState extends PluginConfig {
@@ -126,16 +155,29 @@ export interface LocalConfigStore {
   setLocalStorage(key: string, value: string): Promise<boolean>;
 }
 
+/**
+ * The base prompt shipped up to v0.15. "Preserve uncertainty" made models comment on unclear speech, and
+ * "the detected question" is wrong for a line to say. Saved configs that still hold it move to the new default.
+ */
+export const LEGACY_DEFAULT_INSTRUCTIONS = "Answer the detected question directly and concisely. Preserve uncertainty and prefer useful next actions.";
+const LEGACY_PROMPT_VERSION = "1";
+
 export const DEFAULT_CONFIG: PluginConfig = Object.freeze({
   gatewayUrl: "", // Legacy field retained only for old config compatibility; never used.
   endpointId: "openai-direct",
   provider: "openai",
   model: DEFAULT_ANSWER_MODEL,
   promptId: "helix-direct",
-  promptVersion: "1",
+  // "2" (v0.16): base prompt limited to facts; speech-recognition and spoken-language rules; lines to say.
+  promptVersion: "2",
   instructions:
-    "Answer the detected question directly and concisely. Preserve uncertainty and prefer useful next actions.",
+    "Be direct and concise. Never invent facts: when a fact is not known, say so briefly. Prefer useful next actions.",
   locale: "en",
+  speechLanguages: Object.freeze(["en"]),
+  speechAccuracy: DEFAULT_TRANSCRIPTION_ACCURACY,
+  speechNoiseReduction: DEFAULT_TRANSCRIPTION_NOISE_REDUCTION,
+  speechKeywords: true,
+  speechSilenceGate: true,
   maxResponseSentences: 3,
   conversationMode: "general",
   responseStrategy: "reactive",
@@ -160,9 +202,78 @@ export const DEFAULT_CONFIG: PluginConfig = Object.freeze({
   copilotPeople: true,
   answerLength: DEFAULT_ANSWER_LENGTH,
   newsSearch: true,
+  copilotCues: true,
+  cueModel: DEFAULT_ANSWER_MODEL,
 });
 
+/** Live cues for a config: the stored switch, else the conversation mode's preset (configs saved before v0.17). */
+export function cuesEnabled(config: Pick<PluginConfig, "copilotCues" | "conversationMode">): boolean {
+  return typeof config.copilotCues === "boolean" ? config.copilotCues : modeProfile(config.conversationMode).presets.cues === true;
+}
+
 /** Contract shape consumed by the SDK copilot lane. */
+/**
+ * Speech language. v0.16.1: `PluginConfig.speechLanguages` is the list of spoken languages and is what
+ * speech recognition uses; an empty list sends no language hint (recognition follows what is spoken).
+ * `PluginConfig.locale` mirrors it for the session protocol and older versions: the first language, or
+ * SPEECH_LANGUAGE_AUTO ("auto") for an empty list. Answers and lines follow the spoken language in every case.
+ */
+export const SPEECH_LANGUAGE_AUTO = "auto";
+/** True when the config (or a locale string) has no single speech language ("auto"). */
+export function isMixedSpeechLanguage(value: Pick<PluginConfig, "locale"> | string | undefined): boolean {
+  const locale = typeof value === "string" ? value : value?.locale;
+  return locale?.trim().toLowerCase() === SPEECH_LANGUAGE_AUTO;
+}
+/**
+ * The `locale` to store for a "mixed languages" switch: on gives "auto"; off gives `pinned` (the language
+ * the user typed), or the default language when that is blank or itself "auto".
+ */
+export function speechLocale(mixed: boolean, pinned?: string): string {
+  if (mixed) return SPEECH_LANGUAGE_AUTO;
+  const locale = pinned?.trim().slice(0, 32) ?? "";
+  return locale && !isMixedSpeechLanguage(locale) ? locale : DEFAULT_CONFIG.locale;
+}
+/** Language tag for services that need one language (e.g. an export): undefined unless exactly one language is set. */
+export function pinnedSpeechLanguage(config: Pick<PluginConfig, "locale" | "speechLanguages">): string | undefined {
+  if (config.speechLanguages) return config.speechLanguages.length === 1 ? config.speechLanguages[0] : undefined;
+  const locale = config.locale.trim();
+  return locale && !isMixedSpeechLanguage(locale) ? locale : undefined;
+}
+/** The spoken languages of a config: its list, else the one language of its `locale` (none for "auto"). */
+export function spokenLanguages(config: Pick<PluginConfig, "locale" | "speechLanguages">): string[] {
+  return config.speechLanguages ? cleanSpeechLanguages(config.speechLanguages) : cleanSpeechLanguages([config.locale]);
+}
+/** What to store for a list of spoken languages: the cleaned list and the `locale` that mirrors it. */
+export function speechLanguageSettings(languages: readonly string[]): Pick<PluginConfig, "locale" | "speechLanguages"> {
+  const speechLanguages = cleanSpeechLanguages(languages);
+  return { locale: speechLanguages[0] ?? SPEECH_LANGUAGE_AUTO, speechLanguages };
+}
+/** At most this many languages are chosen for the wearer; they can tick more. */
+const MAX_DEFAULT_LANGUAGES = 4;
+/** The phone's own languages (`navigator.languages`; iOS reports only the first). Empty when unavailable. */
+export function deviceLanguages(): string[] {
+  try {
+    const nav = (globalThis as { navigator?: { languages?: readonly string[]; language?: string } }).navigator;
+    return cleanSpeechLanguages([...(nav?.languages ?? []), ...(nav?.language ? [nav.language] : [])]);
+  } catch { return []; }
+}
+/**
+ * The spoken languages when the wearer has never chosen any.
+ * - Nothing saved (`saved` undefined): the phone's languages plus English, because English is what is most
+ *   often mixed into another language; an English-only phone gets English alone.
+ * - A single language saved by an older version: that language plus the phone's languages. A saved "en" was
+ *   the default, so it does not show that only English is spoken; a phone set to another language does show
+ *   that the other language is likely.
+ * - "auto" saved (v0.16.0 "Mixed languages"): no hint, as it was.
+ */
+export function defaultSpeechLanguages(saved: string | undefined, device: readonly string[] = deviceLanguages()): string[] {
+  if (saved !== undefined && isMixedSpeechLanguage(saved)) return [];
+  const own = saved === undefined ? [] : cleanSpeechLanguages([saved]);
+  const base = saved === undefined ? [...device, "en"] : [...own, ...device];
+  const languages = cleanSpeechLanguages(base).slice(0, MAX_DEFAULT_LANGUAGES);
+  return languages.length ? languages : ["en"];
+}
+
 /**
  * v0.10: a mode switch applies the mode's presets (copilot toggles, auto-answer, strategy) on top
  * of the current config; everything else (models, keys, memory, fact-check) is kept.
@@ -173,7 +284,7 @@ export function applyModePreset<T extends PluginConfig>(config: T, mode: Convers
     ...config, conversationMode: mode, autoAnswer: presets.autoAnswer, responseStrategy: presets.responseStrategy,
     copilotSummarize: presets.summarize, copilotConcepts: presets.concepts, copilotConflicts: presets.conflicts,
     copilotSuggestions: presets.suggestions, copilotImplicitAsks: presets.implicitAsks, copilotWebGrounding: presets.webGrounding,
-    copilotClaims: presets.claims, copilotPeople: presets.people,
+    copilotClaims: presets.claims, copilotPeople: presets.people, copilotCues: presets.cues === true,
   };
 }
 
@@ -188,6 +299,13 @@ export function cleanModePrompts(value: unknown): Record<string, string> | undef
     if (clean && clean !== modeProfile(mode).answer && !/\b(?:sk|rk)-[A-Za-z0-9_-]{16,}/u.test(clean)) result[mode] = clean;
   }
   return Object.keys(result).length ? result : undefined;
+}
+
+/** The cue model as the selected answer provider can call it (another provider's id becomes this provider's default answer model). */
+export function cueModelFromConfig(config: Pick<PluginConfig, "cueModel" | "answerProvider">): string {
+  const provider = answerProviderInfo(config.answerProvider);
+  const wanted = config.cueModel?.trim() || undefined;
+  return provider && provider.api !== "openai" ? providerModel(provider, wanted, "answer") : wanted ?? DEFAULT_CONFIG.cueModel!;
 }
 
 export function copilotSettingsFromConfig(config: PluginConfig): CopilotSettings {
@@ -206,6 +324,8 @@ export function copilotSettingsFromConfig(config: PluginConfig): CopilotSettings
     // Standard length and the default mode-independent prompts send nothing extra.
     ...(cleanAnswerLength(config.answerLength) === DEFAULT_ANSWER_LENGTH ? {} : { answerLength: cleanAnswerLength(config.answerLength) }),
     ...(config.newsSearch === false ? {} : { newsSearch: true }),
+    // Live cues: absent = off in the SDK, so only an enabled switch is sent, with the model that writes web-grounded cues.
+    ...(cuesEnabled(config) ? { cues: true, cueModel: cueModelFromConfig(config) } : {}),
   };
 }
 
@@ -219,6 +339,7 @@ const PERSISTED_STRING_FIELDS = [
   "instructions",
   "locale",
   "copilotModel",
+  "cueModel",
 ] as const satisfies readonly (keyof PluginConfig)[];
 
 const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
@@ -276,27 +397,53 @@ function cleanChoice<T extends string>(
     : fallback;
 }
 
-export function normalizePluginConfig(value: unknown): PluginConfig {
+/**
+ * `device`: the phone's languages, given only when a saved config is loaded (loadPersistedConfig). They
+ * widen a single language saved by a version before 0.16.1; without them that language is kept alone.
+ */
+export function normalizePluginConfig(value: unknown, device?: readonly string[]): PluginConfig {
   const candidate = typeof value === "object" && value !== null
     ? value as Record<string, unknown>
     : {};
 
+  const promptId = cleanString(candidate.promptId, DEFAULT_CONFIG.promptId, 100);
+  const promptVersion = cleanString(candidate.promptVersion, DEFAULT_CONFIG.promptVersion, 32);
+  const instructions = cleanString(candidate.instructions, DEFAULT_CONFIG.instructions, 8_000);
+  const savedLocale = typeof candidate.locale === "string" && candidate.locale.trim() ? candidate.locale.trim().slice(0, 32) : DEFAULT_CONFIG.locale;
+  const listed = Array.isArray(candidate.speechLanguages);
+  // A saved list is the wearer's choice and is kept as it is, empty included. Without one: the single
+  // `locale` of an older version, widened by the phone's languages when they are given.
+  const speechLanguages = listed ? cleanSpeechLanguages(candidate.speechLanguages)
+    : device ? defaultSpeechLanguages(savedLocale, device)
+    : isMixedSpeechLanguage(savedLocale) ? [] : cleanSpeechLanguages([savedLocale]);
+  // `locale` mirrors the list. With neither a list nor a migration it stays as the older version stored it ("ko-KR").
+  const locale = listed || device ? speechLanguages[0] ?? SPEECH_LANGUAGE_AUTO : isMixedSpeechLanguage(savedLocale) ? SPEECH_LANGUAGE_AUTO : savedLocale;
+  // "office-discussion" was the old name of Meeting (v0.10).
+  const mode = cleanChoice(
+    candidate.conversationMode === "office-discussion" ? "general" : candidate.conversationMode,
+    CONVERSATION_MODES,
+    DEFAULT_CONFIG.conversationMode,
+  );
   return {
     gatewayUrl: cleanString(candidate.gatewayUrl, DEFAULT_CONFIG.gatewayUrl, 2_048),
     endpointId: cleanString(candidate.endpointId, DEFAULT_CONFIG.endpointId, 100),
     provider: cleanString(candidate.provider, DEFAULT_CONFIG.provider, 100),
     model: cleanString(candidate.model, DEFAULT_CONFIG.model, 100),
-    promptId: cleanString(candidate.promptId, DEFAULT_CONFIG.promptId, 100),
-    promptVersion: cleanString(candidate.promptVersion, DEFAULT_CONFIG.promptVersion, 32),
-    instructions: cleanString(candidate.instructions, DEFAULT_CONFIG.instructions, 8_000),
-    locale: cleanString(candidate.locale, DEFAULT_CONFIG.locale, 32),
+    promptId,
+    // v0.16: the built-in prompt changed for everyone (mode and speech rules), so a saved built-in version
+    // "1" is recorded as the current one; a host's own prompt id or version is kept.
+    promptVersion: promptId === DEFAULT_CONFIG.promptId && promptVersion === LEGACY_PROMPT_VERSION ? DEFAULT_CONFIG.promptVersion : promptVersion,
+    // The old default base prompt is replaced; a prompt the user wrote is kept as it is.
+    instructions: instructions === LEGACY_DEFAULT_INSTRUCTIONS ? DEFAULT_CONFIG.instructions : instructions,
+    // Mirrors the list: its first language, or "auto" (in one spelling) when it is empty.
+    locale,
+    speechLanguages,
+    speechAccuracy: cleanTranscriptionAccuracy(candidate.speechAccuracy),
+    speechNoiseReduction: cleanTranscriptionNoiseReduction(candidate.speechNoiseReduction),
+    speechKeywords: cleanBoolean(candidate.speechKeywords, true),
+    speechSilenceGate: cleanBoolean(candidate.speechSilenceGate, true),
     maxResponseSentences: cleanSentenceLimit(candidate.maxResponseSentences),
-    // "office-discussion" was the old name of Meeting (v0.10).
-    conversationMode: cleanChoice(
-      candidate.conversationMode === "office-discussion" ? "general" : candidate.conversationMode,
-      CONVERSATION_MODES,
-      DEFAULT_CONFIG.conversationMode,
-    ),
+    conversationMode: mode,
     responseStrategy: cleanChoice(
       candidate.responseStrategy,
       RESPONSE_STRATEGIES,
@@ -331,6 +478,9 @@ export function normalizePluginConfig(value: unknown): PluginConfig {
     copilotPeople: cleanBoolean(candidate.copilotPeople, true),
     answerLength: cleanAnswerLength(candidate.answerLength),
     newsSearch: cleanBoolean(candidate.newsSearch, true),
+    // Stored before v0.17: no switch yet, so the saved conversation mode decides (on for Meeting, off for Partner, Quiet, Notes…).
+    copilotCues: cuesEnabled({ copilotCues: candidate.copilotCues as boolean | undefined, conversationMode: mode }),
+    cueModel: cleanString(candidate.cueModel, DEFAULT_CONFIG.cueModel!, 100),
     ...(cleanModePrompts(candidate.modePrompts) ? { modePrompts: cleanModePrompts(candidate.modePrompts)! } : {}),
   };
 }
@@ -344,14 +494,20 @@ export function serializePersistedConfig(form: SessionFormState): string {
   return JSON.stringify(persistedConfigFromForm(form));
 }
 
-export async function loadPersistedConfig(store: LocalConfigStore): Promise<PluginConfig> {
+/** The defaults for a phone with nothing saved: DEFAULT_CONFIG with the spoken languages chosen from the phone's own. */
+export function defaultConfigFor(device: readonly string[] = deviceLanguages()): PluginConfig {
+  const languages = defaultSpeechLanguages(undefined, device);
+  return languages.length === 1 && languages[0] === DEFAULT_CONFIG.locale ? DEFAULT_CONFIG : { ...DEFAULT_CONFIG, ...speechLanguageSettings(languages) };
+}
+
+export async function loadPersistedConfig(store: LocalConfigStore, device: readonly string[] = deviceLanguages()): Promise<PluginConfig> {
   const raw = await store.getLocalStorage(CONFIG_STORAGE_KEY);
-  if (!raw) return DEFAULT_CONFIG;
+  if (!raw) return defaultConfigFor(device);
 
   try {
     const stored: unknown = JSON.parse(raw);
     assertPersistedStringValuesAreSafe(stored);
-    const normalized = normalizePluginConfig(stored);
+    const normalized = normalizePluginConfig(stored, device);
     return {
       ...normalized,
       gatewayUrl: "",
@@ -360,7 +516,7 @@ export async function loadPersistedConfig(store: LocalConfigStore): Promise<Plug
       answerProvider: ["gateway-default", "mock"].includes(normalized.answerProvider) ? "openai-responses" : normalized.answerProvider,
     };
   } catch {
-    return DEFAULT_CONFIG;
+    return defaultConfigFor(device);
   }
 }
 

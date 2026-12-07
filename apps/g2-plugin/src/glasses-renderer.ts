@@ -9,12 +9,36 @@ import {
   type ImageRawDataUpdate,
   type ImageRawDataUpdateResult,
 } from "@evenrealities/even_hub_sdk";
-import { AnswerPager, paginateAnswer } from "./answer-pager";
+import { AnswerPager, centrePage, paginateAnswer } from "./answer-pager";
 import { SHORTCUT_ACTIONS } from "./shortcut-actions";
 
 export const GLASSES_CONTAINER_ID = 1;
 export const GLASSES_CONTAINER_NAME = "helix-main";
 const MIN_RENDER_DEBOUNCE_MS = 120;
+/** v0.15: how long a glasses write may stay unanswered before it counts as failed (the Even bridge has no timeout of its own). */
+export const TEXT_WRITE_DEADLINE_MS = 15_000, PAGE_WRITE_DEADLINE_MS = 20_000;
+/**
+ * How long after it was started an unanswered text write may still be answered before the same text
+ * is sent again. On a link whose answers are steadily later than the deadline the write did reach the
+ * glasses: the HUD goes on with the other containers and takes the late answer when it comes.
+ */
+export const TEXT_LATE_ANSWER_MS = 30_000;
+/** Pause before the next write after an unanswered one: 5 s, doubling to 30 s while it keeps happening. */
+export const WRITE_TIMEOUT_BACKOFF_MS = 5000, WRITE_TIMEOUT_BACKOFF_MAX_MS = 30_000;
+export function writeTimeoutBackoff(consecutive: number): number {
+  return Math.min(WRITE_TIMEOUT_BACKOFF_MAX_MS, WRITE_TIMEOUT_BACKOFF_MS * 2 ** Math.max(0, Math.min(8, consecutive - 1)));
+}
+export class BridgeTimeoutError extends Error {}
+/**
+ * `promise`, or a BridgeTimeoutError when it has not settled after `ms`. The call itself cannot be
+ * cancelled; a late answer is ignored.
+ */
+export function withDeadline<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new BridgeTimeoutError(`G2 did not answer the ${what} within ${Math.round(ms / 1000)} s`)), ms);
+    Promise.resolve(promise).then(value => { clearTimeout(timer); resolve(value); }, error => { clearTimeout(timer); reject(error); });
+  });
+}
 
 export interface GlassesRenderBridge {
   createStartUpPageContainer(container: CreateStartUpPageContainer): Promise<StartUpPageCreateResult>;
@@ -41,7 +65,8 @@ export interface GlassesConversationState {
   readonly transcript?: AttributedText & { readonly final: boolean };
   /** role/trigger (v0.8): who asked and why it was answered ("manual" | "question" | "proactive"). */
   readonly question?: AttributedText & { readonly confidence?: number; readonly role?: "self" | "other" | "unknown"; readonly trigger?: string };
-  readonly answer?: AttributedText & { readonly streaming: boolean; readonly id?: string; readonly questionId?: string };
+  /** partial (v0.14): the provider cut the answer short; the text is what arrived. */
+  readonly answer?: AttributedText & { readonly streaming: boolean; readonly id?: string; readonly questionId?: string; readonly partial?: boolean };
   readonly answerResetRevision?: number;
   readonly cue?: { readonly id: string; readonly text: string };
   readonly manualPending?: boolean;
@@ -49,7 +74,10 @@ export interface GlassesConversationState {
     readonly id: string;
     readonly delivery: NoteDeliveryState;
   };
+  /** Session-ending failure only (status "failed"); it hides the answer. */
   readonly error?: string;
+  /** v0.14: a transient problem (busy, a failed retry, a copilot failure). Shown briefly; the answer stays up. */
+  readonly notice?: { readonly id: number; readonly text: string };
   readonly interaction?: string;
   /** v0.8 lifecycle: set after a cold start that interrupted a live session; tap resumes. */
   readonly resumePrompt?: string;
@@ -71,15 +99,29 @@ export class GlassesRenderer {
   private generation = 0;
   private initializing?: Promise<void>;
   private inFlight?: Promise<void>;
+  /** v0.15: no scheduled write before this time (set after an unanswered write). */
+  private blockedUntil = 0;
+  private timeouts = 0;
   private cueTimer?: ReturnType<typeof setTimeout>;
   private cueText = "";
   private cueId?: string;
   private readonly consumedCues = new Set<string>();
   private readonly pager = new AnswerPager((text) => {
     if (text) this.clearCue();
-    this.currentFrame = [answerPanel(text || this.cueText)];
+    this.currentFrame = [answerPanel(this.shownText())];
     this.schedule();
   });
+
+  /**
+   * v0.16: the text for the one container. A complete answer page or cue is centred on the canvas
+   * (centrePage); the page a streaming answer is still filling stays top-left, so it does not move at
+   * every token and is written once more, centred, when it is complete.
+   */
+  private shownText(): string {
+    const text = this.pager.text;
+    if (text) return this.pager.isStreaming && this.pager.pageIndex + 1 >= this.pager.pageCount ? text : centrePage(text);
+    return this.cueText ? centrePage(this.cueText) : "";
+  }
 
   public constructor(
     private readonly bridge: GlassesRenderBridge,
@@ -127,10 +169,10 @@ export class GlassesRenderer {
       if (this.consumedCues.size > 200) this.consumedCues.delete(this.consumedCues.values().next().value!);
       if (eligible) {
         this.cueId = state.cue.id; this.cueText = paginateAnswer(state.cue.text)[0] ?? "";
-        this.cueTimer = setTimeout(() => { this.clearCue(); this.currentFrame = [answerPanel(this.pager.text)]; this.schedule(); }, 8000);
+        this.cueTimer = setTimeout(() => { this.clearCue(); this.currentFrame = [answerPanel(this.shownText())]; this.schedule(); }, 8000);
       }
     }
-    this.currentFrame = [answerPanel(this.pager.text || this.cueText)]; this.schedule();
+    this.currentFrame = [answerPanel(this.shownText())]; this.schedule();
   }
 
   private clearCue(): void { clearTimeout(this.cueTimer); this.cueTimer = undefined; this.cueText = ""; this.cueId = undefined; }
@@ -140,7 +182,7 @@ export class GlassesRenderer {
     this.timer = globalThis.setTimeout(() => {
       this.timer = undefined;
       void this.flush();
-    }, this.debounceMs);
+    }, Math.max(this.debounceMs, this.blockedUntil - Date.now()));
   }
 
   public flush(): Promise<void> {
@@ -166,19 +208,22 @@ export class GlassesRenderer {
       for (const panel of frame) {
         if (!this.initialized || generation !== this.generation) return;
         if (this.lastRendered.get(panel.containerID) === panel.content) continue;
-        const updated = await this.bridge.textContainerUpgrade(
+        const updated = await withDeadline(this.bridge.textContainerUpgrade(
           new TextContainerUpgrade({
             containerID: panel.containerID,
             containerName: panel.containerName,
             content: panel.content,
           }),
-        );
+        ), TEXT_WRITE_DEADLINE_MS, `${panel.containerName} text update`);
         if (generation !== this.generation) return;
+        this.timeouts = 0;
         if (!updated) throw new Error(`G2 rejected the ${panel.containerName} text update`);
         this.lastRendered.set(panel.containerID, panel.content);
       }
     } catch (error) {
       if (generation === this.generation) {
+        // Unanswered: wait before the next write so retries do not pile up in a backed-up host.
+        if (error instanceof BridgeTimeoutError) this.blockedUntil = Date.now() + writeTimeoutBackoff(++this.timeouts);
         this.options.onError?.(error instanceof Error ? error : new Error(String(error)));
       }
     }

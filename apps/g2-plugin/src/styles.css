@@ -310,6 +310,9 @@ svg[shape-rendering] { image-rendering: pixelated; }
 .cue { display: grid; gap: 3px; padding: 8px 10px; background: var(--surface); box-shadow: 0 0 0 2px var(--line-soft); }
 .cue-kind { justify-self: start; padding: 0 5px; font-size: 10.5px; font-weight: 800; letter-spacing: 0.04em; text-transform: uppercase; color: var(--amber-text); box-shadow: 0 0 0 2px var(--amber-text); }
 .cue-check .cue-kind { color: var(--cyan); box-shadow: 0 0 0 2px var(--cyan); }
+.cue-title { font-weight: 700; }
+.cue-sources { font-size: 12.5px; overflow-wrap: anywhere; }
+.cue-live .cue-meta { margin: 0; }
 .cue-question { color: var(--ink-3); font-size: 12.5px; font-weight: 600; }
 .cue-text { font-size: 14px; line-height: 1.4; overflow-wrap: anywhere; }
 .mindmap { display: grid; gap: 0; padding: 4px 0; }
@@ -566,6 +569,7 @@ svg[shape-rendering] { image-rendering: pixelated; }
 .message-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-top: 8px; }
 .answer-meta { flex: 1 1 100%; color: var(--ink-3); font-size: 11.5px; line-height: 16px; font-variant-numeric: tabular-nums; }
 .retrieval-note { flex: 1 1 auto; color: var(--ink-3); font-size: 11.5px; font-style: italic; }
+.cut-off-note { flex: 1 1 100%; color: var(--amber-text); font-size: 12px; font-weight: 700; line-height: 17px; overflow-wrap: anywhere; }
 .message-sources { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; overflow-wrap: anywhere; }
 .source-link, .memory-chip {
   display: inline-flex;
@@ -725,8 +729,13 @@ svg[shape-rendering] { image-rendering: pixelated; }
 }
 .suggestion-button:not(:disabled):active { transform: translateY(var(--px)); }
 .suggestion-button:disabled { cursor: default; opacity: 0.7; }
-.suggestion-text { font-size: 15px; font-weight: 700; line-height: 21px; }
-.suggestion-why { grid-column: 2; color: var(--ink-3); font-size: 12.5px; line-height: 17px; }
+.suggestion-text { font-size: 15px; font-weight: 700; line-height: 21px; overflow-wrap: anywhere; }
+.suggestion-why { grid-column: 2; color: var(--ink-3); font-size: 12.5px; line-height: 17px; overflow-wrap: anywhere; }
+/* A suggested question that was already said aloud: struck out and dimmed until the list drops it. */
+.suggestion.is-asked .suggestion-button { --icon-fill: var(--ink-3); background: var(--bg-2); box-shadow: 0 0 0 2px var(--line-soft); }
+.suggestion.is-asked .suggestion-text { color: var(--ink-3); font-weight: 600; text-decoration: line-through; }
+.suggestion.is-asked .copy-button { opacity: 0.6; }
+.suggestion-asked { font-weight: 800; letter-spacing: 0.02em; }
 .ask-kind { margin-top: 4px; color: var(--ink-3); font-size: 12.5px; line-height: 17px; overflow-wrap: anywhere; }
 .status-pill { flex: 0 0 auto; padding: 1px 6px; font-size: 11px; font-weight: 800; letter-spacing: 0.02em; color: var(--pill, var(--ink-2)); background: color-mix(in srgb, var(--pill, var(--ink-2)) 16%, transparent); box-shadow: 0 0 0 2px var(--pill, var(--ink-2)); }
 .pill-pending { --pill: var(--amber-text); animation: blink 1.2s steps(2) infinite; }
@@ -783,6 +792,7 @@ input:disabled { opacity: 0.55; }
 .provider-key-status:empty { display: none; }
 .provider-key-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .toggle-group { display: grid; gap: 6px; margin: 0; padding: 0; border: 0; min-width: 0; }
+.toggle-group.speech-languages { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 12px; }
 .toggle-group legend { margin-bottom: 6px; padding: 0; color: var(--ink-2); font-size: 13px; font-weight: 800; }
 .toggle { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 6px 4px; color: var(--ink); font-size: 14px; font-weight: 600; cursor: pointer; }
 .toggle span { display: grid; gap: 1px; }
@@ -840,8 +850,18 @@ input:disabled { opacity: 0.55; }
 .session-tick.is-on { background: var(--amber); box-shadow: 0 0 0 2px var(--amber-deep), inset 0 0 0 3px var(--surface); }
 .session-card[aria-pressed="true"] { --frame: var(--amber); }
 .history-knowledge { display: grid; gap: 2px; margin: 0 var(--px); padding: 6px 10px 8px; background: var(--surface); box-shadow: 0 0 0 2px var(--line-soft), 0 calc(2 * var(--px)) 0 0 var(--drop); }
-.history-tools { display: flex; align-items: center; gap: 6px; }
-.history-tools input { flex: 1 1 auto; min-width: 0; }
+.history-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.history-tools input { flex: 1 1 140px; min-width: 0; }
+.history-bulk-slot:empty { display: none; }
+.history-bulk { display: grid; gap: 8px; margin: 0 var(--px); padding: 10px 12px; background: var(--surface); box-shadow: 0 0 0 2px var(--line-soft), 0 calc(2 * var(--px)) 0 0 var(--drop); }
+.history-bulk-group { display: grid; gap: 4px; margin: 0; padding: 0; border: 0; min-width: 0; }
+.history-bulk-heading { padding: 0; color: var(--ink); font-size: 13px; font-weight: 800; }
+.history-bulk-row { display: flex; align-items: flex-start; gap: 8px; min-height: 44px; padding: 4px 0; }
+.history-bulk-row input { flex: 0 0 auto; margin-top: 3px; }
+.history-bulk-text { display: grid; min-width: 0; overflow-wrap: anywhere; font-size: 13.5px; }
+.history-bulk-text small { color: var(--ink-3); font-size: 11.5px; }
+.asked-mark, .cut-off-mark { color: var(--ink-3); font-size: 11px; font-weight: 700; }
+.asked-mark { justify-self: start; padding: 0 4px; box-shadow: 0 0 0 1px var(--line-soft); }
 .history-tools .button { flex: 0 0 auto; }
 .history-select[aria-pressed="true"] { color: var(--amber-text); }
 .history-select-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 44px; }
@@ -1042,6 +1062,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 /* Setup → Test key */
 .key-test-row { display: flex; align-items: flex-start; gap: 10px; margin-top: 8px; }
 .key-test-row .button { flex: none; }
+/* v0.17 Mac audio tap (Setup → Audio source) */
+.tap-panel { display: grid; gap: 12px; }
+.tap-panel[hidden] { display: none; }
+.tap-panel .key-test-row { margin-top: 0; }
 .key-test-status { margin: 0; padding-top: 6px; }
 .key-test-status[data-state="ok"] { color: var(--lime); }
 .key-test-status[data-state="error"] { color: var(--rose); }

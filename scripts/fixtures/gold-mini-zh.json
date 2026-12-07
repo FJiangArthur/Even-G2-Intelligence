@@ -1,0 +1,29 @@
+{
+  "synthetic": true,
+  "note": "虚构的测试样例，仅供 scripts/cue-replay.mjs 使用。不是真实对话，也不是真实产品输出。本仓库公开，请勿替换为真实录音内容。",
+  "durationSeconds": 78,
+  "utterances": [
+    { "t": 3, "text": "我们周六早上坐高铁从上海去杭州。" },
+    { "t": 8, "text": "嗯。" },
+    { "t": 10, "text": "高铁大概要3个小时吧。" },
+    { "t": 16, "text": "票价一个人73块，4个人来回就是500左右。" },
+    { "t": 25, "text": "对。" },
+    { "t": 27, "text": "到了先去西湖，然后去灵隐寺。" },
+    { "t": 34, "text": "好的。" },
+    { "t": 36, "text": "听说龙井茶要明前采的才算好茶。" },
+    { "t": 44, "text": "西湖走一圈有多长来着？有人知道吗？" },
+    { "t": 51, "text": "不知道。" },
+    { "t": 54, "text": "那我们租共享单车骑一圈。" },
+    { "t": 60, "text": "可以。" },
+    { "t": 62, "text": "晚上住湖滨，预算每晚600，2晚一共1000。" },
+    { "t": 71, "text": "行，就这么定了。" }
+  ],
+  "cues": [
+    { "t": 12, "title": "沪杭高铁最快约45分钟", "body": "上海虹桥到杭州东的高铁最快45分钟左右，不是3个小时。", "type": "fact_check", "triggerUtteranceIndex": 2, "needsWeb": true },
+    { "t": 19, "title": "73×4人×来回=584元", "body": "73元乘以4人再乘以往返两程是584元，比说的500多出84元。", "type": "arithmetic", "triggerUtteranceIndex": 3, "needsWeb": false },
+    { "t": 30, "title": "灵隐寺：始建于东晋", "body": "灵隐寺始建于东晋咸和年间，是杭州最早的名刹之一，位于西湖以西的飞来峰旁。", "type": "entity", "triggerUtteranceIndex": 5, "needsWeb": true },
+    { "t": 39, "title": "明前茶：清明节前采摘", "body": "明前茶指清明前采的春茶，芽叶细嫩、产量少，所以价格高，并不等于其他时节的茶不好。", "type": "term", "triggerUtteranceIndex": 7, "needsWeb": false },
+    { "t": 47, "title": "西湖环湖一圈约15公里", "body": "西湖环湖路线全长约15公里，骑行一圈约1小时，这回答了刚才的问题。", "type": "spec", "triggerUtteranceIndex": 8, "needsWeb": true },
+    { "t": 65, "title": "600×2晚=1200元，不是1000", "body": "每晚600元住2晚是1200元，比预算的1000元多200元。", "type": "arithmetic", "triggerUtteranceIndex": 12, "needsWeb": false }
+  ]
+}

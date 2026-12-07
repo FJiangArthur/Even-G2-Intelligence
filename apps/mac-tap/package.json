@@ -1,0 +1,27 @@
+{
+  "name": "@helix/mac-tap",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Mac helper that streams call audio (system output + microphone) to the Helix G2 plugin over helix-tap/1",
+  "scripts": {
+    "build": "tsc -p tsconfig.json --noEmit",
+    "build:capture": "node scripts/build-capture.mjs --force",
+    "start": "node scripts/start.mjs",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@helix/conversation-sdk": "0.7.0",
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "@types/node": "^24.3.0",
+    "@types/ws": "^8.18.1",
+    "tsx": "^4.20.5",
+    "typescript": "^5.9.2",
+    "vitest": "^3.2.4"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

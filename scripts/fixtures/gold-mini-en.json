@@ -1,0 +1,33 @@
+{
+  "synthetic": true,
+  "note": "Invented test fixture for scripts/cue-replay.mjs. Not a real conversation and not real product output. Do not replace with real recordings: this repository is public.",
+  "durationSeconds": 100,
+  "utterances": [
+    { "t": 2, "text": "So the plan is to cycle from Lisbon to Porto in early May." },
+    { "t": 7, "text": "Right." },
+    { "t": 9, "text": "It's about 600 kilometers along the coast, I think." },
+    { "t": 15, "text": "If we do 70 kilometers a day on a 350 kilometer route, that is five days of riding." },
+    { "t": 22, "text": "Yeah." },
+    { "t": 24, "text": "And the bikes come back with us on the Alfa Pendular." },
+    { "t": 31, "text": "Mm-hmm." },
+    { "t": 33, "text": "I read that the coast is sunny most of the spring anyway." },
+    { "t": 40, "text": "We should book the hostels this week." },
+    { "t": 45, "text": "Okay." },
+    { "t": 47, "text": "How high is the top of Serra da Estrela again? Does anybody remember?" },
+    { "t": 55, "text": "No idea." },
+    { "t": 58, "text": "Anyway the route stays flat, we avoid the mountains." },
+    { "t": 66, "text": "I'll bring the gravel bike with the tubeless setup." },
+    { "t": 74, "text": "Sure." },
+    { "t": 77, "text": "Budget is 60 euros a day each, so for the two of us over 6 days that's 500." },
+    { "t": 88, "text": "Sounds good." },
+    { "t": 92, "text": "Let's talk on Sunday." }
+  ],
+  "cues": [
+    { "t": 11, "title": "Lisbon–Porto is about 310 km, not 600", "body": "The road distance between Lisbon and Porto is roughly 310 km; coastal cycling routes run 350–400 km. 600 km is nearly double.", "type": "correct", "triggerUtteranceIndex": 2, "needsWeb": true },
+    { "t": 17, "title": "350 km ÷ 70 km/day = 5 days", "body": "350 km at 70 km a day is exactly five riding days, with no rest day included.", "type": "math", "triggerUtteranceIndex": 3, "needsWeb": false },
+    { "t": 27, "title": "Alfa Pendular: CP's tilting express", "body": "Alfa Pendular is the Portuguese railway's fastest service and covers Lisbon to Porto in about three hours. That is the return leg mentioned.", "type": "background", "triggerUtteranceIndex": 5, "needsWeb": true },
+    { "t": 50, "title": "Torre, Serra da Estrela: 1,993 m", "body": "Torre is the highest point of mainland Portugal at 1,993 m. This answers the height question.", "type": "answer", "triggerUtteranceIndex": 10, "needsWeb": true },
+    { "t": 69, "title": "Tubeless: tire seals to the rim, no inner tube", "body": "A tubeless tire holds air against the rim with liquid sealant that closes small punctures, which is why it suits gravel riding.", "type": "define", "triggerUtteranceIndex": 13, "needsWeb": false },
+    { "t": 80, "title": "60 € × 2 people × 6 days = 720 €, not 500", "body": "Two riders at 60 € a day for six days is 720 €. The 500 € figure is 220 € short.", "type": "math", "triggerUtteranceIndex": 15, "needsWeb": false }
+  ]
+}

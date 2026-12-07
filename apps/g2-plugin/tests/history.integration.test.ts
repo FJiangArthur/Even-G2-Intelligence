@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { AudioEvent, AudioInputSource, AudioSpeakerRole, StartUpPageCreateResult, type TextContainerUpgrade, type EvenHubEvent } from "@evenrealities/even_hub_sdk";
-import { DirectConversationTransport, type DirectConversationOptions, type GatewayEvent, type FactCheckResult, type ContextInsight } from "@helix/conversation-sdk";
+import { DirectConversationTransport, type DirectConversationOptions, type GatewayEvent, type FactCheckResult, type ContextInsight, type CopilotCue } from "@helix/conversation-sdk";
 import { G2ConversationController, type G2BridgePort } from "../src/controller";
 import { GlassesRenderer } from "../src/glasses-renderer";
 import { ConversationPresentation } from "../src/presentation";
@@ -24,10 +24,11 @@ function fixture(storage = new Map<string, string>(), factory?: (options?: Direc
   const controller = new G2ConversationController(bridge, renderer, presentation, factory);
   return { controller, presentation, updates, storage, bridge, emit: (event: object) => hubListener?.(event as EvenHubEvent) };
 }
-const form = { ...DEFAULT_CONFIG, transcriptionProvider: "openai-whisper" as const, copilotSummarize: false, copilotConcepts: false, copilotConflicts: false, copilotSuggestions: false, copilotImplicitAsks: false, copilotWebGrounding: false, accessToken: "", openaiApiKey: "test-key", deepgramApiKey: "", sonioxApiKey: "", omiApiKey: "", saveApiKeysOnPhone: false };
+// Live cues off: this file exercises the legacy automatic fact-check lane, which stands down while cues are on (see the test at the end).
+const form = { ...DEFAULT_CONFIG, copilotCues: false, transcriptionProvider: "openai-whisper" as const, copilotSummarize: false, copilotConcepts: false, copilotConflicts: false, copilotSuggestions: false, copilotImplicitAsks: false, copilotWebGrounding: false, accessToken: "", openaiApiKey: "test-key", deepgramApiKey: "", sonioxApiKey: "", omiApiKey: "", saveApiKeysOnPhone: false };
 const omi = [{ id: "one", created_at: "2026-09-01T00:00:00Z", structured: { title: "预算 Budget" }, transcript_segments: [{ text: "预算给了六万元. The launch budget is sixty thousand.", speaker: "Art" }] }, { id: "empty", created_at: "2026-09-02T00:00:00Z", structured: { title: "Title-only meeting" } }];
 
-async function webLaneFixture() {
+async function webLaneFixture(overrides: Partial<typeof form> = {}) {
   let speech = "";
   const events: GatewayEvent[] = [];
   const searches: { signal: AbortSignal; input: { earlierSpeech: string; claim: string }; at: number; resolve: (response: Response) => void }[] = [];
@@ -42,7 +43,7 @@ async function webLaneFixture() {
     return transport;
   });
   await f.controller.initialize();
-  await f.controller.connect({ ...form, liveWebFactCheck: true, autoQuestion: false, autoAnswer: false, autoNotes: false });
+  await f.controller.connect({ ...form, liveWebFactCheck: true, autoQuestion: false, autoAnswer: false, autoNotes: false, ...overrides });
   const transcribe = async (text: string) => {
     const count = events.filter(event => event.type === "transcript.final").length;
     speech = text;
@@ -93,6 +94,7 @@ async function liveHistoryFixture(beforeTranscription?: () => Promise<void>) {
     sources: [{ url: "https://example.com/source", title: "Source" }] };
   return { ...f, transcribe, sessionId: transcript.sessionId,
     deliverInsight: (insight: ContextInsight) => options.insights!.onResult(insight),
+    deliverCue: (cue: CopilotCue) => options.copilot!.onCue!(cue),
     deliverFact: (overrides: Partial<FactCheckResult> = {}) => options.factCheck!.onResult({ ...fact, ...overrides }) };
 }
 
@@ -493,6 +495,33 @@ describe("phone local history integration", () => {
     const archived = f.controller.searchHistory("moon");
     expect(archived.some(item => item.entry.kind === "transcript")).toBe(true);
     expect(archived.some(item => item.entry.kind === "fact-check" && item.entry.sources?.length === 1)).toBe(true);
+    await f.controller.dispose();
+  });
+  it("v0.17: with Live cues on, the automatic web fact check stands down (the cue pass verifies claims instead)", async () => {
+    const f = await webLaneFixture({ copilotCues: true });
+    await f.transcribe("Apollo 11 landed on the Moon in 1969.");
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(f.searches).toHaveLength(0);
+    await f.controller.dispose();
+  });
+  it("v0.17: a delivered live cue is saved with the session, with its provenance, and not while the session is being deleted", async () => {
+    const f = await liveHistoryFixture();
+    const spokenAt = Date.now() - 3200;
+    // Synthetic cue.
+    const cue = { id: "cue-1", type: "correct" as const, title: "Tower is 330 m, not 500 m", body: "The tower stands about 330 m with its antennas. The spoken 500 m is well above that.",
+      trigger: "the tower is 500 meters tall", transcriptId: "t1", speaker: "Other speaker", spokenAt, createdAt: new Date().toISOString(), latencyMs: 3200,
+      grounded: "web" as const, sources: [{ url: "https://example.org/tower", title: "Tower facts" }], priority: 8, model: "gpt-6.1-terra", promptVersion: "helix-cues-v2" };
+    f.deliverCue(cue);
+    await f.controller.flushHistory();
+    const saved = f.controller.openHistorySession(f.sessionId)!.entries.filter(entry => entry.kind === "cue");
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toMatchObject({ id: `${f.sessionId}:cue:cue-1`, text: `${cue.title}\n${cue.body}`, speaker: "Helix", sources: [{ url: "https://example.org/tower", title: "Tower facts" }],
+      metadata: { cueType: "correct", grounded: "web", trigger: cue.trigger, triggerSpeaker: "Other speaker", model: "gpt-6.1-terra", promptVersion: "helix-cues-v2", latencyMs: "3200", spokenAt: new Date(spokenAt).toISOString(), transcriptId: "t1" } });
+    expect(f.presentation.snapshot().cues).toHaveLength(1);
+    // The same cue delivered again replaces its entry; it is never duplicated.
+    f.deliverCue(cue);
+    await f.controller.flushHistory();
+    expect(f.controller.openHistorySession(f.sessionId)!.entries.filter(entry => entry.kind === "cue")).toHaveLength(1);
     await f.controller.dispose();
   });
 });

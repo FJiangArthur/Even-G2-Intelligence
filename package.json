@@ -12,12 +12,13 @@
     "services/*"
   ],
   "scripts": {
-    "build": "npm run build -w @helix/conversation-sdk && npm run build -w @helix/gateway && npm run build -w @helix/g2-plugin",
-    "test": "npm run test -w @helix/conversation-sdk && npm run test -w @helix/gateway && npm run test -w @helix/g2-plugin",
+    "build": "npm run build -w @helix/conversation-sdk && npm run build -w @helix/gateway && npm run build -w @helix/g2-plugin && npm run build -w @helix/mac-tap",
+    "test": "npm run test -w @helix/conversation-sdk && npm run test -w @helix/gateway && npm run test -w @helix/g2-plugin && npm run test -w @helix/mac-tap",
     "check": "npm run build && npm run test",
     "dev:gateway": "npm run dev -w @helix/gateway",
     "dev:plugin": "npm run dev -w @helix/g2-plugin",
-    "pack:g2": "npm run pack -w @helix/g2-plugin"
+    "pack:g2": "npm run pack -w @helix/g2-plugin",
+    "tap": "npm run start -w @helix/mac-tap --"
   },
   "license": "MIT",
   "author": "Art Jiang",

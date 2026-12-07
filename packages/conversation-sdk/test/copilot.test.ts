@@ -50,6 +50,22 @@ describe("ConversationCopilot", () => {
     const off = copilotSchema({ ...DEFAULT_COPILOT_SETTINGS, conflicts: false, implicitAsks: false, claims: false, people: false });
     expect(off).toMatchObject({ required: ["summary", "concepts", "suggestedQuestions"] });
   });
+  it("does not mark lines as processed that arrived during a pass and pushed old lines out of the 60k buffer", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let n = 0;
+    const h = harness(async body => { if (body.text && ++n === 1) await gate; return message(JSON.stringify({ summary: { bullets: [`Bullet ${n}`], keyFacts: [] }, concepts: [], conflicts: [], suggestedQuestions: [], asks: [], claims: [{ text: "the shipment leaves on March 3", speaker: "Speaker", scope: "conversation" }], people: [] })); });
+    h.copilot.submit("t1", "First topic."); await settle(); // pass 1 in flight with one line
+    h.copilot.submit("m1", "MARK the shipment leaves on March 3.");
+    for (let i = 0; i < 14; i++) h.copilot.submit(`b${i}`, `B${i} ${"x".repeat(3995 - String(i).length)}`);
+    h.copilot.submit("tail", "x".repeat(4000)); // 60k exceeded: "First topic." leaves the buffer mid-pass
+    release(); await settle();
+    // Pass 1 covered only the line that is gone; everything submitted meanwhile is still new speech, none of it "earlier".
+    const second = JSON.parse((JSON.parse(h.fetch.mock.calls[1]![1]!.body as string) as Body).input);
+    expect(second.earlierConversation).toBe("");
+    expect(h.copilot.claims.map(claim => claim.transcriptId)).toEqual(["m1"]);
+    h.copilot.cancel();
+  });
   it("includes the previous summary so summarization is incremental", async () => {
     let n = 0;
     const h = harness(body => body.text ? message(JSON.stringify({ summary: { bullets: [`Bullet ${++n}`], keyFacts: [] }, concepts: [], conflicts: [], suggestedQuestions: [], asks: [] })) : message("x"));
@@ -88,7 +104,8 @@ describe("ConversationCopilot", () => {
     expect(h.concepts[0]!.explanation.length).toBeLessThanOrEqual(500);
     expect(h.concepts[0]!.explanation).not.toMatch(/[\u0000-\u001f]/u);
     expect(h.conflicts).toEqual([]);
-    expect((h.suggestions[0] as unknown[]).length).toBe(5);
+    // v0.16: the default mode (Meeting) suggests lines to say, at most three (five in the question modes).
+    expect((h.suggestions[0] as unknown[]).length).toBe(3);
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
   it("dedupes concepts, conflicts and asks across the session by normalized key", async () => {

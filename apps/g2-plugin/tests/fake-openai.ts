@@ -3,7 +3,7 @@
  * Covers /audio/transcriptions, /responses (stream + JSON, json_schema, web_search),
  * /chat/completions (stream + JSON), /realtime/client_secrets and the realtime
  * transcription WebSocket. Outputs are computed from request content (never random)
- * so tests can assert on concepts, conflicts, asks and summaries.
+ * so tests can assert on concepts, conflicts, asks, live cues and summaries.
  *
  * It deliberately inspects body fields instead of assuming one request shape so it
  * keeps working while the SDK lanes evolve. Unknown paths return 404 and are recorded.
@@ -16,7 +16,7 @@ export type FakeRequestKind =
 /** What the fake decided the request was for (useful for assertions). */
 export type FakeIntent =
   | "transcription" | "client-secret" | "answer" | "insight" | "fact-check" | "copilot"
-  | "lookup" | "propose" | "verify" | "unknown";
+  | "lookup" | "propose" | "verify" | "cue" | "unknown";
 
 export interface FakeRecordedRequest {
   readonly url: string;
@@ -35,6 +35,32 @@ export interface FakeRecordedRequest {
   aborted?: boolean;
   /** Output text the fake produced. */
   output?: string;
+  /** Fault injected into this request (see FakeOpenAI.injectFault). */
+  fault?: FakeFaultKind;
+  /** HTTP status the fake answered with. */
+  status?: number;
+}
+
+/**
+ * Fault injection (interview harness). A fault applies to the next `times` requests of its intent:
+ *  - "http-error": the request is answered with `status` (default 500) before any work;
+ *  - "slow-first-token": a streamed answer waits `firstTokenMs` (default 4000) before its first delta;
+ *  - "malformed-event": a streamed answer carries one SSE event that is not valid JSON after `afterDeltas` deltas, then continues;
+ *  - "cut-off": a streamed answer stops after `afterDeltas` deltas with response.incomplete (chat: finish_reason "length");
+ *  - "bad-json": a JSON-schema response (the copilot analysis) returns text that does not parse.
+ */
+export type FakeFaultKind = "http-error" | "slow-first-token" | "malformed-event" | "cut-off" | "bad-json";
+export interface FakeFault {
+  readonly kind: FakeFaultKind;
+  /** Requests it applies to. Default "answer"; "bad-json" defaults to any request that asks for a JSON schema. */
+  readonly intent?: FakeIntent | "any";
+  /** How many matching requests it hits. Default 1; Infinity = every request until clearFaults(). */
+  readonly times?: number;
+  /** Let this many matching requests through untouched first. Default 0. */
+  readonly skip?: number;
+  readonly status?: number;
+  readonly firstTokenMs?: number;
+  readonly afterDeltas?: number;
 }
 
 export interface FakeLatency {
@@ -77,6 +103,11 @@ export interface FakeOpenAI {
   setFailure(path: string, status: number | undefined): void;
   byIntent(intent: FakeIntent): FakeRecordedRequest[];
   reset(): void;
+  /** Fault injection for the interview harness; see FakeFault. */
+  injectFault(fault: FakeFault): void;
+  clearFaults(): void;
+  /** Faults that still have requests left to hit. */
+  pendingFaults(): readonly FakeFault[];
 }
 
 const BASE = "https://api.openai.com/v1";
@@ -99,10 +130,13 @@ export const FAKE_GLOSSARY: Readonly<Record<string, string>> = Object.freeze({
 export interface FakeConcept { term: string; explanation: string }
 export interface FakeConflict { earlier: string; later: string; explanation: string }
 export interface FakeAsk { kind: "lookup" | "propose" | "question"; topic: string; trigger: string }
+/** A live-cue candidate of the copilot pass (the SDK's `cues` schema item). needsWeb = the write stage searches and writes it. */
+export interface FakeCue { type: string; title: string; body: string; trigger: string; needsWeb: boolean; query: string; confident: boolean }
 export interface FakeAnalysis {
   concepts: FakeConcept[];
   conflicts: FakeConflict[];
   asks: FakeAsk[];
+  cues: FakeCue[];
   bullets: string[];
   keyFacts: string[];
   suggestions: { question: string; why: string }[];
@@ -153,6 +187,18 @@ export function analyzeConversation(raw: string): FakeAnalysis {
     asks.push({ kind: "question", topic: trigger.replace(/^I'?d like to hear about\s*/iu, "").replace(/[.]$/u, ""), trigger });
   }
 
+  // Live cues, from the same regex triggers as above. Availability needs the web (the write stage finishes it);
+  // two different amounts of money are arithmetic the model can state at once.
+  const cues: FakeCue[] = [];
+  const lookup = asks.find(ask => ask.kind === "lookup");
+  if (lookup) cues.push({ type: "background", title: "", body: "", trigger: lookup.trigger, needsWeb: true, query: lookup.topic, confident: false });
+  if (money.length >= 2) {
+    const first = Number(money[0]![0]), last = Number(money.at(-1)![0]), usd = (value: number) => `$${value.toLocaleString("en-US")}`;
+    cues.push({ type: "math", title: `${usd(first)} vs ${usd(last)}: ${usd(Math.abs(first - last))} apart`,
+      body: `The ${usd(last)} stated now is ${usd(Math.abs(first - last))} ${last < first ? "below" : "above"} the ${usd(first)} stated earlier.`,
+      trigger: money.at(-1)![1], needsWeb: false, query: "", confident: true });
+  }
+
   const all = sentences(text).filter(s => !/^[{[]/.test(s));
   const bullets = all.filter((_, i) => i % 3 === 0).slice(0, 6).map(s => s.slice(0, 140));
   if (!bullets.length) bullets.push("Conversation started.");
@@ -162,7 +208,7 @@ export function analyzeConversation(raw: string): FakeAnalysis {
     ...concepts.slice(0, 2).map(c => ({ question: `How exactly is ${c.term} used here?`, why: `${c.term} came up without a definition.` })),
   ].slice(0, 5);
   if (!suggestions.length) suggestions.push({ question: "What is the next concrete step and who owns it?", why: "No owner was stated yet." });
-  return { concepts, conflicts, asks, bullets, keyFacts, suggestions };
+  return { concepts, conflicts, asks, cues, bullets, keyFacts, suggestions };
 }
 
 /* ------------------------------------------------------------------ */
@@ -234,6 +280,10 @@ function classify(body: Record<string, unknown>, path: string): FakeIntent {
   const format = schemaFormat(body);
   const name = (format?.name ?? "").toLowerCase();
   const user = lastUserText(body).toLowerCase();
+  // The copilot pass names its schema; its instructions mention verifying and looking things up (live cues), which must not reclassify it.
+  if (/copilot/.test(name)) return "copilot";
+  // Live cue write stage: a web_search request without a schema whose instructions ask for one cue card.
+  if (!format && hasWebSearch(body) && /\bcue card\b/.test(instructions)) return "cue";
   if (/verif/.test(name) || /\bverif(?:y|ication)\b/.test(instructions)) return "verify";
   if (/lookup/.test(name) || (/\blook\s?up\b/.test(instructions) && hasWebSearch(body))) return "lookup";
   if (/propos/.test(name) || /\bpropos(?:e|ed|al)\b/.test(instructions)) return format && /copilot|summary|concept/.test(name) ? "copilot" : "propose";
@@ -280,6 +330,7 @@ export interface FillContext { analysis: FakeAnalysis; intent: FakeIntent; answe
 function arrayFor(key: string, ctx: FillContext): unknown[] {
   const k = key.toLowerCase();
   const a = ctx.analysis;
+  if (/^cues?$/.test(k)) return a.cues;
   if (/concept|term|glossary/.test(k)) return a.concepts;
   if (/conflict|contradiction|inconsisten/.test(k)) return a.conflicts;
   if (/suggest|follow/.test(k)) return a.suggestions;
@@ -360,6 +411,14 @@ function answerText(intent: FakeIntent, body: Record<string, unknown>, analysis:
     const raw = collectStrings(body.input ?? body.messages).join("\n");
     const claim = (() => { try { return String((JSON.parse(raw) as { claim?: unknown }).claim ?? request); } catch { return request; } })();
     return JSON.stringify({ status: "supported", summary: `Public sources are consistent with: ${claim.slice(0, 160)}` });
+  }
+  if (intent === "cue") {
+    // Input is the SDK's write-stage JSON: { trigger, type, draft, query, conversation, recentCues, today }.
+    const raw = collectStrings(body.input ?? body.messages).join("\n");
+    const input = (() => { try { return JSON.parse(raw) as { trigger?: unknown; query?: unknown }; } catch { return {}; } })();
+    if (!/lead time|hard to order|backorder|in stock|availability/iu.test(`${String(input.trigger ?? "")} ${String(input.query ?? "")}`)) return JSON.stringify({ none: true });
+    return JSON.stringify({ type: "background", title: "Jetson Orin modules list 12–16 week lead times",
+      body: "Example Distributor lists 12 to 16 weeks for Jetson Orin modules. Developer kits ship sooner but are allocation-limited." });
   }
   if (intent === "lookup" || (intent === "answer" && /lead time|hard to order/i.test(request))) {
     return "Jetson Orin modules currently list 12 to 16 week lead times at major distributors; developer kits ship sooner but are allocation-limited.";
@@ -570,6 +629,20 @@ export function createFakeOpenAI(options: FakeOpenAIOptions = {}): FakeOpenAI {
   const now = options.now ?? (() => Date.now());
   const seenPrefixes = new Set<string>();
   const takeTranscript = () => transcripts.shift() ?? options.fallbackTranscript ?? "";
+  const faults: { fault: FakeFault; left: number; skip: number }[] = [];
+  /** The first pending fault that applies to this request, used up once. */
+  const takeFault = (intent: FakeIntent, stream: boolean, schema: boolean): FakeFault | undefined => {
+    for (const [index, entry] of faults.entries()) {
+      // The copilot analysis is the request with a JSON schema; its classified intent varies with its instructions.
+      const fault = entry.fault, target = fault.intent ?? (fault.kind === "bad-json" ? "any" : "answer");
+      if (target !== "any" && target !== intent) continue;
+      if (fault.kind === "bad-json" ? !schema : fault.kind !== "http-error" && !stream) continue;
+      if (entry.skip > 0) { entry.skip--; continue; }
+      if (--entry.left <= 0) faults.splice(index, 1);
+      return fault;
+    }
+    return undefined;
+  };
 
   const fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -589,7 +662,7 @@ export function createFakeOpenAI(options: FakeOpenAIOptions = {}): FakeOpenAI {
       ...(headerValue(init, "authorization") ? { authorization: headerValue(init, "authorization") } : {}), startedAt: now() };
     requests.push(record);
     signal?.addEventListener("abort", () => { record.aborted = true; }, { once: true });
-    const done = (response: Response) => { record.endedAt ??= now(); return response; };
+    const done = (response: Response) => { record.endedAt ??= now(); record.status = response.status; return response; };
 
     if (!url.startsWith(BASE)) return done(new Response("not found", { status: 404 }));
     const forced = failures.get(path);
@@ -609,18 +682,25 @@ export function createFakeOpenAI(options: FakeOpenAIOptions = {}): FakeOpenAI {
       return done(Response.json({ value: `ek_fake_${(++counter).toString(36)}`, expires_at: Math.floor(now() / 1000) + 600, session: body.session ?? {} }));
     }
     if (kind === "unknown") return done(Response.json({ error: { message: "unknown path" } }, { status: 404 }));
+    const fault = takeFault(intent, stream, format !== undefined);
+    if (fault) record.fault = fault.kind;
+    if (fault?.kind === "http-error") {
+      const status = fault.status ?? 500;
+      return done(Response.json({ error: { message: "injected failure", code: status === 401 ? "invalid_api_key" : "fake" } }, { status }));
+    }
 
     const model = typeof body.model === "string" ? body.model : "unknown";
     const conversation = conversationText(body);
     const analysis = analyzeConversation(conversation);
     const answer = answerText(intent, body, analysis);
     const ctx: FillContext = { analysis, intent, answer, target: lastUserText(body) };
-    const output = format ? JSON.stringify(fillSchema(format.schema, format.name ?? "root", ctx)) : answer;
+    const output = fault?.kind === "bad-json" ? "{\"summary\": {\"bullets\": [\"cut"
+      : format ? JSON.stringify(fillSchema(format.schema, format.name ?? "root", ctx)) : answer;
     record.output = output;
     const prefix = `${path}|${model}|${instructionsText(body).slice(0, 200)}`;
     const usage = usageFor(body, output, seenPrefixes.has(prefix), webSearch);
     seenPrefixes.add(prefix);
-    const sources = webSearch ? (intent === "lookup" ? LOOKUP_SOURCES : VERIFY_SOURCES) : [];
+    const sources = webSearch ? (intent === "lookup" || intent === "cue" ? LOOKUP_SOURCES : VERIFY_SOURCES) : [];
     const annotations = sources.map((s, i) => ({ type: "url_citation", url: s.url, title: s.title, start_index: 0, end_index: Math.min(output.length, 20 + i) }));
     const responseId = nextId("resp"), messageId = nextId("msg");
     const searchItem = webSearch ? [{ type: "web_search_call", id: nextId("ws"), status: "completed", action: { type: "search", query: ctx.analysis.asks[0]?.topic ?? ctx.target.slice(0, 80) } }] : [];
@@ -638,20 +718,51 @@ export function createFakeOpenAI(options: FakeOpenAIOptions = {}): FakeOpenAI {
     }
 
     const encoder = new TextEncoder();
-    const pieces = chunkText(output);
+    const firstTokenMs = fault?.kind === "slow-first-token" ? fault.firstTokenMs ?? 4000 : latency.firstTokenMs;
+    const allPieces = chunkText(output);
+    const cutAt = fault?.kind === "cut-off" ? Math.max(1, Math.min(allPieces.length - 1, fault.afterDeltas ?? 6)) : undefined;
+    const pieces = cutAt === undefined ? allPieces : allPieces.slice(0, cutAt);
+    const malformedAt = fault?.kind === "malformed-event" ? Math.max(1, Math.min(pieces.length, fault.afterDeltas ?? 2)) : undefined;
+    const malformed = { wait: 0, data: "data: {\"type\":\"response.output_text.delta\",\"delta\":\"oop\n\n" };
     const events: { wait: number; data: string }[] = [];
-    if (kind === "responses-stream") {
+    if (cutAt !== undefined) {
+      // The provider stopped early: what arrived is all there is.
+      const partial = pieces.join("");
+      record.output = partial;
+      if (kind === "responses-stream") {
+        events.push({ wait: 0, data: sse({ type: "response.created", response: { id: responseId, status: "in_progress", model } }) });
+        pieces.forEach((delta, index) => events.push({ wait: index === 0 ? firstTokenMs : latency.interTokenMs,
+          data: sse({ type: "response.output_text.delta", item_id: messageId, output_index: 0, content_index: 0, delta }) }));
+        events.push({ wait: 0, data: sse({ type: "response.incomplete", response: { id: responseId, object: "response", status: "incomplete", model,
+          incomplete_details: { reason: "max_output_tokens" },
+          output: [{ type: "message", id: messageId, role: "assistant", status: "incomplete", content: [{ type: "output_text", text: partial, annotations: [] }] }], usage: responsesUsage } }) });
+      } else {
+        const base = { id: responseId, object: "chat.completion.chunk", model };
+        pieces.forEach((content, index) => events.push({ wait: index === 0 ? firstTokenMs : latency.interTokenMs,
+          data: sse({ ...base, choices: [{ index: 0, delta: index === 0 ? { role: "assistant", content } : { content }, finish_reason: null }] }) }));
+        events.push({ wait: 0, data: sse({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "length" }] }) });
+        events.push({ wait: 0, data: "data: [DONE]\n\n" });
+      }
+    } else if (kind === "responses-stream") {
       events.push({ wait: 0, data: sse({ type: "response.created", response: { id: responseId, status: "in_progress", model } }) });
       for (const item of searchItem) events.push({ wait: latency.webSearchMs, data: sse({ type: "response.output_item.done", output_index: 0, item }) });
-      pieces.forEach((delta, index) => events.push({ wait: index === 0 ? latency.firstTokenMs : latency.interTokenMs,
-        data: sse({ type: "response.output_text.delta", item_id: messageId, output_index: searchItem.length, content_index: 0, delta }) }));
+      pieces.forEach((delta, index) => {
+        if (index === malformedAt) events.push(malformed);
+        events.push({ wait: index === 0 ? firstTokenMs : latency.interTokenMs,
+          data: sse({ type: "response.output_text.delta", item_id: messageId, output_index: searchItem.length, content_index: 0, delta }) });
+      });
+      if (malformedAt === pieces.length) events.push(malformed);
       annotations.forEach((annotation, index) => events.push({ wait: 0, data: sse({ type: "response.output_text.annotation.added", item_id: messageId, output_index: searchItem.length, content_index: 0, annotation_index: index, annotation }) }));
       events.push({ wait: 0, data: sse({ type: "response.output_text.done", item_id: messageId, output_index: searchItem.length, content_index: 0, text: output }) });
       events.push({ wait: 0, data: sse({ type: "response.completed", response: completedResponse }) });
     } else {
       const base = { id: responseId, object: "chat.completion.chunk", model };
-      pieces.forEach((content, index) => events.push({ wait: index === 0 ? latency.firstTokenMs : latency.interTokenMs,
-        data: sse({ ...base, choices: [{ index: 0, delta: index === 0 ? { role: "assistant", content } : { content }, finish_reason: null }] }) }));
+      pieces.forEach((content, index) => {
+        if (index === malformedAt) events.push(malformed);
+        events.push({ wait: index === 0 ? firstTokenMs : latency.interTokenMs,
+          data: sse({ ...base, choices: [{ index: 0, delta: index === 0 ? { role: "assistant", content } : { content }, finish_reason: null }] }) });
+      });
+      if (malformedAt === pieces.length) events.push(malformed);
       events.push({ wait: 0, data: sse({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }) });
       const includeUsage = (body.stream_options as { include_usage?: boolean } | undefined)?.include_usage === true;
       if (includeUsage) events.push({ wait: 0, data: sse({ ...base, choices: [], usage: chatUsage }) });
@@ -668,6 +779,7 @@ export function createFakeOpenAI(options: FakeOpenAIOptions = {}): FakeOpenAI {
       },
       cancel() { record.endedAt ??= now(); },
     });
+    record.status = 200;
     return new Response(streamBody, { status: 200, headers: { "content-type": "text/event-stream" } });
   };
 
@@ -684,7 +796,10 @@ export function createFakeOpenAI(options: FakeOpenAIOptions = {}): FakeOpenAI {
     pendingTranscripts: () => [...transcripts],
     setFailure(path, status) { if (status === undefined) failures.delete(path); else failures.set(path, status); },
     byIntent: intent => requests.filter(request => request.intent === intent),
-    reset() { requests.length = 0; sockets.length = 0; transcripts.length = 0; seenPrefixes.clear(); Object.assign(latency, ZERO_LATENCY, options.latency); },
+    reset() { requests.length = 0; sockets.length = 0; transcripts.length = 0; seenPrefixes.clear(); faults.length = 0; Object.assign(latency, ZERO_LATENCY, options.latency); },
+    injectFault(fault) { const left = fault.times ?? 1; if (left > 0) faults.push({ fault, left, skip: Math.max(0, fault.skip ?? 0) }); },
+    clearFaults() { faults.length = 0; },
+    pendingFaults: () => faults.map(entry => entry.fault),
   };
 }
 

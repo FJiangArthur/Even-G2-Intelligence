@@ -13,7 +13,7 @@ bash scripts/run_gate.sh
 npm run pack:g2
 ```
 
-The pack command produces `apps/g2-plugin/helix-g2.ehpk`. Fixed provider origins are in `app.json`; no localhost or Helix gateway origin is needed in a release. Development files served by Vite are not a provider relay.
+The pack command produces `apps/g2-plugin/helix-g2.ehpk`. Fixed provider origins are in `app.json`, together with the fixed local addresses of the optional Mac audio tap (`docs/AUDIO_TAP.md`); no localhost or Helix gateway origin is needed in a release. Development files served by Vite are not a provider relay.
 
 Single press asks using recent/local context; double press asks using the whole captured session. Separate phone buttons expose the same actions. Each manual request cancels/replaces previous answer work. Hold opens the microphone and release submits; phone Pause/Disconnect and system exit remain available. Double-tap no longer exits. Chat renders attributed transcript/question/answer/note cards rather than protocol JSON. Glasses are answer-only, blank when idle, with full-width native text and automatic page advancement instead of persistent dashboard panels.
 

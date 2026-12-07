@@ -8,12 +8,21 @@ import {
   DEFAULT_COPILOT_MODEL,
   answerLengthProfile,
   answerProviderInfo,
+  cueGrounding,
+  cueModelCanSearch,
   providerLimitations,
   providerModel,
   searchAvailability,
   MODE_PROFILES,
   PICKER_MODES,
   TRANSCRIPTION_CATALOG,
+  SPEECH_LANGUAGES,
+  TRANSCRIPTION_ACCURACIES,
+  cleanSpeechLanguages,
+  cleanTranscriptionAccuracy,
+  cleanTranscriptionNoiseReduction,
+  speechLanguageLabel,
+  transcriptionDelay,
   modeProfile,
   formatMs,
   formatUsd,
@@ -24,25 +33,32 @@ import {
   type HudMirror,
   type TranscriptionModelInfo,
 } from "@helix/conversation-sdk";
-import { feedBlocks, PARTIAL_TRANSCRIPT_ID, type PresentationSnapshot, type FeedItem, type FeedBlock, type CompanionTab } from "./presentation";
+import { feedBlocks, PARTIAL_TRANSCRIPT_ID, SAY_NEXT_TITLE, type PresentationSnapshot, type FeedItem, type FeedBlock, type CompanionTab } from "./presentation";
 import { HistoryPanel, copyToClipboard, sourceLink } from "./history-panel";
 import { KnowledgePanel } from "./knowledge-panel";
 import { PeoplePanel } from "./people-panel";
 import * as glassesHud from "./glasses-hud";
+import { CUE_TAG } from "./glasses-hud";
 import type { G2ConversationController } from "./controller";
 import { SHORTCUT_ACTIONS, type ShortcutActionId } from "./shortcut-actions";
+import { MAC_TAP_SOURCE, tapCaptureText, tapStateText, type TapConnectionMode, type TapView } from "./mac-tap";
+import { parseAudioTapCode } from "@helix/conversation-sdk";
 import {
   DEFAULT_TRANSCRIPTION_PROVIDER,
   TRANSCRIPTION_PROVIDERS,
+  speechLanguageSettings,
+  spokenLanguages,
   type PluginConfig,
   type ProviderCredentialLoadResult,
   type ProviderCredentialPersistenceResult,
   type SessionFormState,
+  cuesEnabled,
 } from "./config";
 import { icon, mascotMarkup, modeIcon, pixelSvg, pixelText, MASCOT_FRAMES, type IconName, type MascotState } from "./pixel-art";
 import { TAB_DEFINITIONS, defaultTabForHudView, shouldFollowHud, tabFromKey } from "./tabs";
 import { renderNotebook } from "./notebook-panel";
-import type { TodoOp } from "@helix/conversation-sdk";
+import type { TodoOp, CopilotSuggestion } from "@helix/conversation-sdk";
+import * as conversationSdk from "@helix/conversation-sdk";
 
 /* v0.8 glasses mirror contract (glasses agent, src/glasses-mirror.ts). Resolved without a static
  * import so the phone UI builds before that module lands; falls back to a local text mirror. */
@@ -100,12 +116,20 @@ function splitOutsideParens(text: string): string[] {
 
 export type RehearsalSpeed = 1 | 2 | 4;
 
+/** Setup → Audio source → Mac audio tap fields. The code is held like an API key: masked, saved only with the opt-in. */
+export interface TapFormState { readonly code: string; readonly mode: TapConnectionMode; readonly saveCodeOnPhone: boolean }
+
 export interface CompanionUiActions {
   readonly onConnect: (form: SessionFormState) => Promise<void>;
   readonly onStart: () => Promise<void>;
   readonly onTogglePause: () => Promise<void>;
   readonly onDisconnect: () => Promise<void>;
   readonly onAsk: (question: string) => Promise<void>;
+  /**
+   * v0.16: the wearer tapped a line to say (suggestion kind "say") to mark it as said. Wire to
+   * presentation.markSuggestionSaid so the glasses stop offering it; the phone strikes it out either way.
+   */
+  readonly onSayLine?: (id: string, text: string) => void | Promise<void>;
   readonly onAskLocal: () => Promise<void>;
   readonly onAskGlobal: () => Promise<void>;
   readonly onClearProviderKeys: () => Promise<ProviderCredentialPersistenceResult>;
@@ -119,6 +143,9 @@ export interface CompanionUiActions {
   readonly onVerifyClaim?: (claimId: string) => void | Promise<void>;
   readonly onRehearse?: (scriptId: string, speed: RehearsalSpeed) => void | Promise<void>;
   readonly onStopRehearsal?: () => void | Promise<void>;
+  /** v0.17 Mac audio tap: the pairing code (as typed), connection mode or the save opt-in changed. */
+  readonly onTapSettings?: (settings: TapFormState) => void | Promise<{ readonly ok: boolean; readonly message: string } | void>;
+  readonly onTapReconnect?: () => void;
   /** Notes mode: one to-do list operation from the phone (add / update / complete / remove / move). */
   readonly onTodoEdit?: (op: TodoOp) => void | Promise<unknown>;
   /** Run the copilot lane now (summary/concepts/suggestions refresh). */
@@ -162,6 +189,10 @@ export class CompanionUi {
   private lastTouchAt = Number.NEGATIVE_INFINITY;
   private lastHud?: { readonly view: string; readonly lastGesture?: string };
   private mirrorSignature = "";
+  /** The mirror screen is scrolled out of view (IntersectionObserver; stays false where there is none). */
+  private mirrorOffscreen = false;
+  /** A frame changed while the mirror was off screen: repaint when it comes back. */
+  private mirrorStale = false;
   private loadModePrompt?: () => void;
   private controller?: G2ConversationController;
   private actions?: CompanionUiActions;
@@ -177,9 +208,11 @@ export class CompanionUi {
     string,
     { readonly element: HTMLElement; signature: string }
   >();
-  private readonly panelSignatures = new Map<string, string>();
+  private readonly panelGate = new PanelGate();
   private activeTab: CompanionTab = "answers";
   private lastSnapshot?: PresentationSnapshot;
+  /** v0.16: lines to say the wearer tapped as said on this phone (suggestion id -> when). */
+  private readonly saidLines = new Map<string, string>();
   private lastPeekSeq = 0;
   private peekTimer?: ReturnType<typeof setTimeout>;
   private settingsTimer?: ReturnType<typeof setTimeout>;
@@ -355,6 +388,18 @@ export class CompanionUi {
     this.button("diagnostics-refresh").addEventListener("click", showDiagnostics);
     this.button("diagnostics-copy").addEventListener("click", () => { showDiagnostics(); void this.copyText(diagnosticsReport(), this.button("diagnostics-copy")); });
     this.button("diagnostics-clear").addEventListener("click", () => { clearDiagnostics(); showDiagnostics(); });
+    // v0.17 Mac audio tap: the code is checked as it is typed (length, characters, checksum) before anything connects.
+    const tapChanged = () => {
+      this.showTapCodeCheck();
+      void Promise.resolve(actions.onTapSettings?.(this.readTapForm())).then(result => {
+        if (result && !result.ok) { const status = this.element("tap-code-status"); status.dataset.state = "error"; status.textContent = result.message; }
+      }).catch(() => undefined);
+    };
+    this.input("tap-code").addEventListener("input", tapChanged);
+    this.select("tap-mode").addEventListener("change", tapChanged);
+    this.input("tap-save-code").addEventListener("change", tapChanged);
+    this.select("mic-source").addEventListener("change", () => this.showTapPanel());
+    this.button("tap-reconnect").addEventListener("click", () => actions.onTapReconnect?.());
     this.input("openai-api-key").addEventListener("change", () => { void testKey(); });
     this.button("rehearse-play").addEventListener("click", () => {
       const scriptId = this.select("rehearsal-script").value;
@@ -375,12 +420,24 @@ export class CompanionUi {
       if (this.lastSnapshot) this.renderMirror(this.lastSnapshot);
     };
     try { if (globalThis.localStorage?.getItem(MIRROR_OPEN_KEY) === "false") setMirrorOpen(false); } catch { /* storage unavailable */ }
+    // The page is one scroller: while the mirror is scrolled away its screen is not rebuilt.
+    if (typeof IntersectionObserver === "function") {
+      new IntersectionObserver(entries => {
+        const entry = entries[entries.length - 1];
+        if (!entry) return;
+        this.mirrorOffscreen = !entry.isIntersecting;
+        if (!entry.isIntersecting || !this.mirrorStale) return;
+        this.mirrorStale = false;
+        this.mirrorSignature = "";
+        if (this.lastSnapshot) this.renderMirror(this.lastSnapshot);
+      }).observe(this.element("mirror-screen"));
+    }
     this.button("mirror-toggle").addEventListener("click", () => {
       const open = this.element("mirror").dataset.open !== "true";
       setMirrorOpen(open);
       try { globalThis.localStorage?.setItem(MIRROR_OPEN_KEY, String(open)); } catch { /* storage unavailable */ }
     });
-    // Long-press (550 ms) on an "Ask them" suggestion copies it instead of asking Helix.
+    // Long-press (550 ms) on a suggestion (a question to ask or a line to say) copies it instead of acting on it.
     let pressTimer: ReturnType<typeof setTimeout> | undefined;
     let suppressClick: HTMLElement | undefined;
     this.root.addEventListener("pointerdown", (event) => {
@@ -408,6 +465,12 @@ export class CompanionUi {
       } else if (action === "ask") {
         void this.runAction(() => actions.onAsk(text));
         this.selectTab("answers");
+      } else if (action === "said" && id) {
+        // v0.16: a line to say is marked as said. Nothing is asked of Helix and the tab stays.
+        this.saidLines.set(id, new Date().toISOString());
+        if (this.saidLines.size > 200) this.saidLines.delete(this.saidLines.keys().next().value!);
+        if (actions.onSayLine) void this.runAction(async () => { await actions.onSayLine?.(id, text); });
+        if (this.lastSnapshot) this.render(this.lastSnapshot);
       } else if (action === "verify-claim" && id) {
         target.dataset.state = "sent";
         target.setAttribute("aria-label", "Verification requested");
@@ -507,6 +570,8 @@ export class CompanionUi {
       this.element(`panel-${definition.id}`).hidden = !selected;
     }
     this.root.querySelector<HTMLElement>(".shell")?.setAttribute("data-tab", tab);
+    // A copilot panel is not built while hidden: bring it up to date before it is measured.
+    if (this.lastSnapshot && this.panelGate.isStale(tab)) this.renderCopilotPanel(tab, this.lastSnapshot);
     this.alignPanel(tab, previousTab);
     this.revealTab(tab);
     if (tab === "history") this.historyPanel?.refresh();
@@ -540,12 +605,12 @@ export class CompanionUi {
   }
 
   public render(input: PresentationSnapshot): void {
-    const snapshot = withSnapshotDefaults(input);
+    const snapshot = withSaidLines(withSnapshotDefaults(input), this.saidLines);
     this.lastSnapshot = snapshot;
     const status = this.element("session-status");
     status.textContent = snapshot.status;
     status.className = `status status-${snapshot.status}`;
-    this.element("session-status-detail").textContent = statusDetail(snapshot.status, snapshot.error);
+    this.element("session-status-detail").textContent = this.tapSelected ? tapStatusDetail(snapshot.status, snapshot.error) : statusDetail(snapshot.status, snapshot.error);
 
     const connected = ACTIVE.includes(snapshot.status);
     const connecting = ["connecting", "authorizing"].includes(snapshot.status);
@@ -569,10 +634,7 @@ export class CompanionUi {
     this.renderHud(snapshot);
     this.renderMirror(snapshot);
     this.renderFeed(snapshot, connected, connecting);
-    this.renderPanel("concepts", snapshot, () => this.renderConcepts(snapshot));
-    this.renderPanel("summary", snapshot, () => this.renderSummary(snapshot));
-    this.renderPanel("qa", snapshot, () => this.renderQa(snapshot, connected));
-    this.renderPanel("checks", snapshot, () => this.renderChecks(snapshot));
+    for (const tab of COPILOT_PANELS) this.renderCopilotPanel(tab, snapshot);
     this.peoplePanel?.renderLive(snapshot);
     this.followGlasses(snapshot);
     this.renderBadges(snapshot);
@@ -584,6 +646,7 @@ export class CompanionUi {
   private renderMirror(snapshot: PresentationSnapshot): void {
     const hud = snapshotHud(snapshot);
     const strip = this.element("mirror");
+    const stripWasHidden = strip.hidden;
     strip.hidden = !hud;
     if (!hud) return;
     const open = strip.dataset.open === "true";
@@ -595,8 +658,11 @@ export class CompanionUi {
     const firstBody = hud.body.split("\n").map(line => line.replace(/^▶\s*/u, "").trim()).find(Boolean);
     this.element("mirror-line").textContent = oneLine(firstBody || hud.caption || hud.header || "");
     const screen = this.element("mirror-screen");
+    const wasHidden = stripWasHidden || screen.hidden;
     screen.hidden = !open;
     if (!open) return;
+    this.mirrorStale = !shouldPaintMirror({ offscreen: this.mirrorOffscreen, wasHidden, painted: screen.childElementCount > 0 });
+    if (this.mirrorStale) return;
     if (MIRROR.renderGlassesMirror) {
       try { MIRROR.renderGlassesMirror(screen, hud); return; } catch { /* fall back to the text mirror */ }
     }
@@ -655,6 +721,41 @@ export class CompanionUi {
     notice.className = `field-note provider-key-status${warning ? " is-warning" : ""}`;
   }
 
+  // ---- v0.17 Mac audio tap ----
+  public readTapForm(): TapFormState {
+    return { code: this.input("tap-code").value, mode: this.select("tap-mode").value as TapConnectionMode, saveCodeOnPhone: this.input("tap-save-code").checked };
+  }
+  public writeTapForm(state: TapFormState): void {
+    this.input("tap-code").value = state.code;
+    this.select("tap-mode").value = state.mode;
+    this.input("tap-save-code").checked = state.saveCodeOnPhone;
+    this.showTapCodeCheck(); this.showTapPanel();
+  }
+  /** "Clear saved API keys" also forgets the saved pairing code; the typed one stays for this run. */
+  public clearTapCodeSaving(): void { this.input("tap-save-code").checked = false; }
+  /** Live connection state, the Mac's capture state, and which source the status line names. */
+  public setTapView(view: TapView & { selected: boolean; listening: boolean }): void {
+    this.tapSelected = view.selected;
+    const state = tapStateText(view, view.listening), line = this.element("tap-state");
+    line.dataset.state = state.tone; line.textContent = state.text;
+    const capture = view.state === "streaming" && !view.paused ? tapCaptureText(view.capture) : undefined, captureLine = this.element("tap-capture");
+    captureLine.hidden = !capture; captureLine.textContent = capture ?? "";
+    captureLine.classList.toggle("is-warning", view.capture?.systemAudio === "unavailable" || view.capture?.microphone === "unavailable");
+    this.button("tap-reconnect").disabled = !view.listening || !view.codeOk;
+    this.showTapPanel();
+    if (this.lastSnapshot) this.element("session-status-detail").textContent = view.selected ? tapStatusDetail(this.lastSnapshot.status, this.lastSnapshot.error) : statusDetail(this.lastSnapshot.status, this.lastSnapshot.error);
+  }
+  private tapSelected = false;
+  private showTapPanel(): void { this.element("tap-panel").hidden = this.select("mic-source").value !== MAC_TAP_SOURCE; }
+  private showTapCodeCheck(): void {
+    const typed = this.input("tap-code").value.trim(), status = this.element("tap-code-status");
+    if (!typed) { status.dataset.state = "idle"; status.textContent = ""; return; }
+    const parsed = parseAudioTapCode(typed);
+    status.dataset.state = parsed.ok ? "ok" : "error";
+    status.textContent = parsed.ok ? "The code checks out." : parsed.message;
+  }
+  // ---- end Mac audio tap ----
+
   public readForm(): SessionFormState {
     return {
       gatewayUrl: "",
@@ -673,7 +774,12 @@ export class CompanionUi {
       ...this.sessionIdentity,
       model: this.selectedAnswerModel(),
       instructions: this.textarea("instructions").value.trim(),
-      locale: this.input("locale").value.trim(),
+      // v0.16.1: the ticked spoken languages (none ticked = no language hint) and the recognition options.
+      ...speechLanguageSettings(this.checkedSpeechLanguages()),
+      speechAccuracy: cleanTranscriptionAccuracy(this.select("speech-accuracy").value),
+      speechNoiseReduction: cleanTranscriptionNoiseReduction(this.select("speech-noise").value),
+      speechKeywords: this.input("speech-keywords").checked,
+      speechSilenceGate: this.input("speech-silence-gate").checked,
       maxResponseSentences: Number.parseInt(this.input("sentence-limit").value, 10),
       conversationMode: this.select("conversation-mode").value as SessionFormState["conversationMode"],
       responseStrategy: this.select("response-strategy").value as SessionFormState["responseStrategy"],
@@ -696,6 +802,8 @@ export class CompanionUi {
       copilotWebGrounding: this.input("copilot-web-grounding").checked,
       copilotClaims: this.input("copilot-claims").checked,
       copilotPeople: this.input("copilot-people").checked,
+      copilotCues: this.input("copilot-cues").checked,
+      cueModel: this.select("cue-model").value || modelForProvider(this.select("answer-provider").value, undefined, "answer"),
     };
   }
 
@@ -733,7 +841,7 @@ export class CompanionUi {
     // The OpenAI model list says nothing about another provider's models.
     if ((this.select("answer-model").dataset.family ?? "openai") !== "openai") return;
     const ids = new Set(accessible);
-    for (const id of ["answer-model", "copilot-model"]) {
+    for (const id of ["answer-model", "copilot-model", "cue-model"]) {
       for (const option of this.select(id).options) {
         if (!option.value || option.value === CUSTOM_MODEL) continue;
         const base = option.dataset.label ?? option.textContent ?? option.value;
@@ -777,13 +885,24 @@ export class CompanionUi {
     // Provider first: it decides which models the two pickers offer.
     this.select("answer-provider").value = config.answerProvider;
     if (this.select("answer-provider").value !== config.answerProvider) this.select("answer-provider").value = "openai-responses";
-    this.syncProviderModels(config.model, config.copilotModel);
+    this.syncProviderModels(config.model, config.copilotModel, config.cueModel);
     this.select("answer-length").value = answerLengthProfile(config.answerLength).id;
     this.input("news-search").checked = config.newsSearch !== false;
     this.textarea("instructions").value = config.instructions;
-    this.input("locale").value = config.locale;
+    const spoken = spokenLanguages(config);
+    // A language kept from an older setting that the list does not offer gets its own switch, so it is not lost.
+    const list = this.element("speech-languages");
+    for (const tag of spoken) if (!this.speechLanguageInput(tag)) list.insertAdjacentHTML("beforeend", speechLanguageToggle(tag));
+    for (const input of list.querySelectorAll<HTMLInputElement>("input[data-speech-language]")) input.checked = spoken.includes(input.dataset.speechLanguage ?? "");
+    this.select("speech-accuracy").value = cleanTranscriptionAccuracy(config.speechAccuracy);
+    this.select("speech-noise").value = cleanTranscriptionNoiseReduction(config.speechNoiseReduction);
+    this.input("speech-keywords").checked = config.speechKeywords !== false;
+    this.input("speech-silence-gate").checked = config.speechSilenceGate !== false;
     this.input("sentence-limit").value = String(config.maxResponseSentences);
-    this.select("conversation-mode").value = modeProfile(config.conversationMode).picker ? config.conversationMode : "general";
+    // The saved mode is shown as itself whenever the picker offers it (Candidate is `interviewee`);
+    // only an id with no option (the legacy `office-discussion` name of Meeting) falls back to Meeting.
+    const modeSelect = this.select("conversation-mode"), savedMode = modeProfile(config.conversationMode).id;
+    modeSelect.value = [...modeSelect.options].some(option => option.value === savedMode) ? savedMode : "general";
     this.showMode(config.conversationMode);
     this.select("response-strategy").value = config.responseStrategy;
     this.select("transcription-provider").value = config.transcriptionProvider;
@@ -799,6 +918,7 @@ export class CompanionUi {
     this.input("copilot-web-grounding").checked = config.copilotWebGrounding;
     this.input("copilot-claims").checked = config.copilotClaims !== false;
     this.input("copilot-people").checked = config.copilotPeople !== false;
+    this.input("copilot-cues").checked = cuesEnabled(config);
   }
 
   private selectedAnswerModel(): string {
@@ -811,14 +931,15 @@ export class CompanionUi {
    * Shows the selected answer provider's models in the answer and copilot pickers. A selection that
    * belongs to another provider is replaced by this provider's default; custom ids are kept.
    */
-  private syncProviderModels(model?: string, copilotModel?: string): void {
+  private syncProviderModels(model?: string, copilotModel?: string, cueModel?: string): void {
     const providerId = this.select("answer-provider").value, provider = answerProviderInfo(providerId);
     const family = !provider || provider.api === "openai" ? "openai" : provider.id;
-    const answer = this.select("answer-model"), copilot = this.select("copilot-model");
-    const wantedModel = model ?? this.selectedAnswerModel(), wantedCopilot = copilotModel ?? copilot.value;
+    const answer = this.select("answer-model"), copilot = this.select("copilot-model"), cue = this.select("cue-model");
+    const wantedModel = model ?? this.selectedAnswerModel(), wantedCopilot = copilotModel ?? copilot.value, wantedCue = cueModel ?? cue.value;
     if ((answer.dataset.family ?? "openai") !== family) {
       answer.innerHTML = providerModelOptionsMarkup(providerId, "answer");
       copilot.innerHTML = providerModelOptionsMarkup(providerId, "copilot");
+      cue.innerHTML = cueModelOptionsMarkup(providerId);
     }
     answer.dataset.family = copilot.dataset.family = family;
     const selected = modelForProvider(providerId, wantedModel, "answer");
@@ -832,6 +953,13 @@ export class CompanionUi {
       copilot.append(option);
     }
     copilot.value = selectedCopilot;
+    // The cue model is one of the provider's answer models (it writes the web-grounded cues).
+    const selectedCue = modelForProvider(providerId, wantedCue, "answer");
+    if (![...cue.options].some(option => option.value === selectedCue)) {
+      const option = document.createElement("option"); option.value = selectedCue; option.textContent = `${selectedCue} (saved)`;
+      cue.append(option);
+    }
+    cue.value = selectedCue;
   }
 
   private syncCustomModel(focus: boolean): void {
@@ -876,15 +1004,32 @@ export class CompanionUi {
     const search = searchAvailability(providerId, has);
     const searchNote = this.element("search-provider-note");
     searchNote.textContent = search.message; searchNote.classList.toggle("is-warning", !search.available);
+    // Live cues: who searches for and writes the sourced cards with this cue model, or that none will be sourced.
+    const cueNote = this.element("cue-model-note"), cuesOn = this.input("copilot-cues").checked;
+    const grounding = cueGrounding(providerId, this.select("cue-model").value, has, { copilotModel: this.select("copilot-model").value, webGrounding: this.input("copilot-web-grounding").checked });
+    cueNote.textContent = cuesOn ? grounding.message : ""; cueNote.hidden = !cuesOn;
+    cueNote.classList.toggle("is-warning", cuesOn && !grounding.grounded);
     const limits = providerLimitations(providerId, has), providerNote = this.element("answer-provider-note");
     providerNote.textContent = limits.join(" "); providerNote.hidden = limits.length === 0;
     this.element("answer-length-note").textContent = answerLengthProfile(this.select("answer-length").value).blurb;
     const stt = transcriptionCatalog().find(item => item.profileId === this.select("transcription-provider").value);
     this.element("transcription-note").textContent = stt ? transcriptionNote(stt) : "";
     this.element("transcription-note").classList.toggle("is-warning", Boolean(stt?.deprecated));
+    const speech = speechSetupNotes(this.checkedSpeechLanguages(), this.select("transcription-provider").value, this.select("speech-accuracy").value);
+    this.element("speech-languages-note").textContent = speech.languages;
+    this.element("speech-languages-note").classList.toggle("is-warning", speech.single);
+    this.element("speech-accuracy-note").textContent = speech.accuracy;
   }
 
   private hasKey(id: string): boolean { return this.input(id).value.trim().length > 0; }
+
+  private speechLanguageInput(tag: string): HTMLInputElement | null {
+    return [...this.element("speech-languages").querySelectorAll<HTMLInputElement>("input[data-speech-language]")].find(input => input.dataset.speechLanguage === tag) ?? null;
+  }
+  /** The ticked spoken languages, in list order. */
+  private checkedSpeechLanguages(): string[] {
+    return cleanSpeechLanguages([...this.element("speech-languages").querySelectorAll<HTMLInputElement>("input[data-speech-language]")].filter(input => input.checked).map(input => input.dataset.speechLanguage ?? ""));
+  }
 
   private openKeys(): void {
     this.selectTab("setup");
@@ -935,7 +1080,7 @@ export class CompanionUi {
     const strip = this.element("peek");
     strip.dataset.tab = peek.tab;
     strip.dataset.kind = peek.kind;
-    const iconName: IconName = { concept: "bulb", conflict: "warning", ask: "magnifier", verification: "shield", suggestion: "question" }[peek.kind] as IconName;
+    const iconName: IconName = { concept: "bulb", conflict: "warning", ask: "magnifier", verification: "shield", suggestion: "question", cue: "bulb" }[peek.kind] as IconName;
     this.element("peek-icon").innerHTML = icon(iconName);
     this.element("peek-title").textContent = peek.title;
     this.element("peek-text").textContent = peek.text;
@@ -1141,7 +1286,7 @@ export class CompanionUi {
   private updateFeedElement(article: HTMLElement, item: FeedItem, meta?: AnswerMeta): void {
     const partial = item.id === "transcript-partial";
     const kind = item.kind === "question" && item.questionKind ? ` question-${item.questionKind}` : "";
-    const className = `message message-${item.kind}${kind}${item.streaming ? " is-streaming" : ""}${partial ? " is-partial" : ""}`;
+    const className = `message message-${item.kind}${kind}${item.streaming ? " is-streaming" : ""}${partial ? " is-partial" : ""}${item.partial ? " is-cut-off" : ""}`;
     if (article.className !== className) article.className = className;
     const ariaLabel = `${item.label} message`;
     if (article.getAttribute("aria-label") !== ariaLabel) {
@@ -1172,13 +1317,14 @@ export class CompanionUi {
       const footer = document.createElement("div"); footer.className = "message-footer";
       const line = answerMetaLine(meta, item.meta);
       if (line) { const metaLine = document.createElement("small"); metaLine.className = "answer-meta"; metaLine.textContent = line; footer.append(metaLine); }
+      if (item.partial) footer.append(el("small", "cut-off-note", CUT_OFF_NOTE));
       const retrieval = retrievalNote(meta);
       if (retrieval) { const note = document.createElement("small"); note.className = "retrieval-note"; note.textContent = retrieval; footer.append(note); }
       footer.append(verifyButton(item.body, item.id, "answer"));
       article.append(footer);
     }
-    if (item.kind === "question" && item.questionKind === "you") {
-      // The wearer's own question is never auto-answered; offer it explicitly.
+    if (item.kind === "question" && item.questionKind === "you" && !item.answered) {
+      // The wearer's own question is not auto-answered outside Interviewer mode; offer it explicitly.
       const footer = el("div", "message-footer");
       footer.append(el("small", "answer-meta", "Not auto-answered"), actionButton("ask", "Ask Helix", { target: item.body }, "button button-secondary button-small"));
       article.append(footer);
@@ -1201,10 +1347,17 @@ export class CompanionUi {
   /* ---------------------------------------------------- copilot tabs */
 
   private renderPanel(tab: CompanionTab, snapshot: PresentationSnapshot, build: () => Node[]): void {
-    const signature = panelSignature(tab, snapshot);
-    if (this.panelSignatures.get(tab) === signature) return;
-    this.panelSignatures.set(tab, signature);
+    if (!this.panelGate.due(tab, tab === this.activeTab, () => panelSignature(tab, snapshot))) return;
     this.element(`${tab}-content`).replaceChildren(...build());
+  }
+  private renderCopilotPanel(tab: CompanionTab, snapshot: PresentationSnapshot): void {
+    switch (tab) {
+      case "concepts": this.renderPanel(tab, snapshot, () => this.renderConcepts(snapshot)); break;
+      case "summary": this.renderPanel(tab, snapshot, () => this.renderSummary(snapshot)); break;
+      case "qa": this.renderPanel(tab, snapshot, () => this.renderQa(snapshot, ACTIVE.includes(snapshot.status))); break;
+      case "checks": this.renderPanel(tab, snapshot, () => this.renderChecks(snapshot)); break;
+      default: break;
+    }
   }
 
   private renderConcepts(snapshot: PresentationSnapshot): Node[] {
@@ -1259,20 +1412,28 @@ export class CompanionUi {
   }
 
   private renderQa(snapshot: PresentationSnapshot, connected: boolean): Node[] {
-    const nodes: Node[] = [];
-    // v0.8 kind "ask": questions the wearer could ask the other party.
-    nodes.push(el("h3", "section-label", "Ask them"));
-    if (snapshot.suggestions.length) {
-      nodes.push(el("p", "field-note", "Say these to the other person. Tap to ask Helix instead; hold or use Copy to copy."));
+    const nodes: Node[] = [...this.renderCues(snapshot)];
+    // Suggestions, headed for what they are: "Say next" for lines to read aloud (v0.16), else for the mode:
+    // "Ask them", "Probes to ask" (Interviewer), or the "They may ask" / "Ask them" groups of Candidate mode.
+    // Asked or said ones stay struck out until the SDK drops them.
+    for (const group of suggestionGroups(snapshot.glasses.mode, snapshot.suggestions)) {
+      nodes.push(el("h3", "section-label", group.heading));
+      if (!group.items.length) { nodes.push(el("p", "field-note", group.empty)); continue; }
+      nodes.push(el("p", "field-note", group.note));
       const list = el("ul", "card-list suggestion-list");
-      for (const suggestion of snapshot.suggestions) {
-        const row = el("li", "suggestion");
-        const button = actionButton("ask", "", { target: suggestion.question }, "suggestion-button");
+      for (const suggestion of group.items) {
+        const asked = Boolean(suggestion.askedAt);
+        const row = el("li", `suggestion${asked ? " is-asked" : ""}`);
+        // A line to say is marked as said by its tap (works offline); a question is sent to Helix.
+        const line = group.action === "said";
+        const button = actionButton(group.action === "said" ? "said" : "ask", "", { target: suggestion.question, id: suggestion.id }, "suggestion-button");
         button.dataset.longpress = "copy";
-        button.disabled = !connected;
-        button.append(iconNode("question"), el("span", "suggestion-text", suggestion.question));
-        if (suggestion.why) button.append(el("small", "suggestion-why", suggestion.why));
-        button.setAttribute("aria-label", `Ask Helix: ${suggestion.question}`);
+        button.disabled = line ? asked : !connected;
+        button.append(iconNode(asked ? "check" : line ? "bubble" : "question"), el("span", "suggestion-text", suggestion.question));
+        const why = suggestionWhyText(suggestion.why);
+        if (asked) button.append(el("small", "suggestion-why suggestion-asked", group.doneLabel ?? "Asked"));
+        else if (why) button.append(el("small", "suggestion-why", why));
+        button.setAttribute("aria-label", `${asked ? `Already ${(group.doneLabel ?? "Asked").toLowerCase()}. ` : ""}${group.tapLabel}: ${suggestion.question}`);
         const copy = actionButton("copy", "", { target: suggestion.question }, "copy-button");
         copy.innerHTML = `${icon("copy", "icon copy-icon")}<span>Copy</span>`;
         copy.setAttribute("aria-label", `Copy: ${suggestion.question}`);
@@ -1280,10 +1441,8 @@ export class CompanionUi {
         list.append(row);
       }
       nodes.push(list);
-      if (!connected) nodes.push(el("p", "field-note", "Connect to ask Helix a suggested question. Copy works offline."));
-    } else {
-      nodes.push(el("p", "field-note", "Questions worth asking the other person appear here as the conversation develops."));
     }
+    if (snapshot.suggestions.some(item => item.kind !== "say") && !connected) nodes.push(el("p", "field-note", "Connect to ask Helix a suggested question. Copy works offline."));
     // v0.8 kind "answer": questions others asked the wearer (answered on the glasses).
     const asked = snapshot.feed.filter(item => item.kind === "question" && (item.questionKind === "they" || item.questionKind === "you"));
     if (asked.length) {
@@ -1300,6 +1459,8 @@ export class CompanionUi {
       nodes.push(list);
     }
     // v0.8 kind "implicit": information needs inside statements.
+    // Live cues supersede the lookups: the section stays only while it has something to show.
+    if (snapshot.cuesEnabled && !snapshot.asks.length) return nodes;
     nodes.push(el("h3", "section-label", "Heard in conversation"));
     if (!snapshot.asks.length) {
       nodes.push(el("p", "field-note", "When someone mentions something to look up or decide (a lead time, a price, a design choice), Helix picks it up here."));
@@ -1321,6 +1482,35 @@ export class CompanionUi {
       if (ask.status === "done" && ask.answer) {
         const actions = el("div", "card-actions"); actions.append(verifyButton(`${ask.topic}: ${ask.answer}`, ask.id, "answer")); card.append(actions);
       }
+      list.append(card);
+    }
+    nodes.push(list);
+    return nodes;
+  }
+
+  /** v0.17 live cues, newest first: what the glasses were offered (they show only the best few). */
+  private renderCues(snapshot: PresentationSnapshot): Node[] {
+    const cues = snapshot.cues ?? [];
+    if (!cues.length && !snapshot.cuesEnabled) return [];
+    const nodes: Node[] = [el("h3", "section-label", "Cues")];
+    if (!cues.length) {
+      nodes.push(el("p", "field-note", "Corrections, quick sums and sourced facts about what was just said appear here. The most useful ones pop up on the glasses."));
+      return nodes;
+    }
+    const list = el("ol", "card-list cue-list");
+    for (const cue of [...cues].reverse()) {
+      const card = el("li", `card ask-card cue-card cue-${cue.type}`);
+      card.dataset.id = cue.id;
+      const head = el("div", "card-head");
+      head.append(el("span", "status-pill cue-tag", CUE_TAG[cue.type] ?? "CUE"), el("h3", "card-title", cue.title));
+      card.append(head);
+      if (cue.body) card.append(el("p", "card-body", cue.body));
+      if (cue.trigger?.trim()) card.append(el("p", "ask-kind", `${cue.speaker?.trim() ? `${cue.speaker.trim()}: ` : ""}“${cue.trigger.trim()}”`));
+      const sources = sourceList(cue.sources ?? []);
+      if (sources) card.append(sources);
+      const spoken = Number.isFinite(cue.spokenAt) ? new Date(cue.spokenAt) : undefined;
+      const latency = Number.isFinite(cue.latencyMs) ? `${(Math.max(0, cue.latencyMs) / 1000).toFixed(1)} s` : "";
+      card.append(el("p", "panel-meta cue-meta", [spoken && !Number.isNaN(spoken.getTime()) ? formatClock(spoken.toISOString()) : "", cue.grounded === "web" ? "web search" : "model knowledge", cue.model, latency].filter(Boolean).join(" · ")));
       list.append(card);
     }
     nodes.push(list);
@@ -1466,6 +1656,7 @@ export function transcriptionCatalog(): TranscriptionModelInfo[] {
 export function transcriptionNote(item: TranscriptionModelInfo): string {
   const parts = [item.model];
   if (item.profileId === "openai-realtime") parts.push("streaming · lowest latency");
+  if (item.profileId === "soniox" && !/stream/i.test(item.label)) parts.push("streaming · mixed languages");
   parts.push(item.pricePerMinute === undefined ? "price n/a" : `$${item.pricePerMinute}/min`);
   if (item.deprecated) parts.push(item.deprecated);
   return parts.join(" · ");
@@ -1502,6 +1693,15 @@ export function providerModelOptionsMarkup(providerId: string, kind: "answer" | 
 function directProviderOptionsMarkup(): string {
   return `<optgroup label="Direct providers · Chat Completions">${ANSWER_PROVIDER_CATALOG.filter(provider => provider.api === "chat")
     .map(provider => `<option value="${escapeHtml(provider.id)}">${escapeHtml(provider.title)}</option>`).join("")}</optgroup>`;
+}
+
+/**
+ * Cue model picker: the provider's answer models (no custom id). A model that cannot itself search the web
+ * (model catalog / provider registry) says so in its label; the note under the picker says what then happens.
+ */
+export function cueModelOptionsMarkup(providerId = "openai-responses"): string {
+  const fallback = modelForProvider(providerId, undefined, "answer");
+  return providerModels(providerId).map(model => `<option value="${escapeHtml(model.id)}">${escapeHtml(model.label)}${model.id === fallback ? " · default" : ""}${cueModelCanSearch(providerId, model.id) ? "" : " · no web search"}</option>`).join("");
 }
 
 function copilotModelOptionsMarkup(): string {
@@ -1695,6 +1895,10 @@ export function companionMarkup(rehearsalScripts: readonly RehearsalScriptOption
               <label for="copilot-model">Copilot model (summary, concepts, lookups)
                 <select id="copilot-model">${copilotModelOptionsMarkup()}</select>
               </label>
+              <label for="cue-model">Cue model (web-grounded live cues)
+                <select id="cue-model">${cueModelOptionsMarkup()}</select>
+              </label>
+              <p id="cue-model-note" class="field-note" role="status"></p>
               <label for="answer-provider">Answer provider
                 <select id="answer-provider">
                   <option value="openai-responses">OpenAI Responses</option>
@@ -1715,6 +1919,7 @@ export function companionMarkup(rehearsalScripts: readonly RehearsalScriptOption
               </div>
               <fieldset class="toggle-group">
                 <legend>Background features</legend>
+                ${toggle("copilot-cues", "Live cues", "Short corrections, sums and sourced facts about what was just said pop up on the glasses, in place of the concept and lookup pop-ups")}
                 ${toggle("copilot-summarize", "Rolling summary")}
                 ${toggle("copilot-concepts", "Concept cards")}
                 ${toggle("copilot-conflicts", "Flag conflicting statements")}
@@ -1824,9 +2029,58 @@ export function companionMarkup(rehearsalScripts: readonly RehearsalScriptOption
                 <textarea id="instructions" rows="4" maxlength="8000"></textarea>
               </label>
               <div class="field-grid prompt-grid">
-                <label for="locale">Locale<input id="locale" type="text" /></label>
                 <label for="sentence-limit">Max answer sentences<input id="sentence-limit" type="number" min="1" max="10" inputmode="numeric" /></label>
               </div>
+            </section>
+
+            <section class="config-group" aria-labelledby="audio-source-title" data-no-persist>
+              <div class="config-group-heading"><h3 id="audio-source-title">Audio source</h3><p>Where Helix listens. The glasses microphone is the default.</p></div>
+              <label for="mic-source">Microphone
+                <select id="mic-source" data-no-persist>
+                  <option value="glasses">Glasses (default)</option><option value="phone">Phone (untested on hardware)</option><option value="${MAC_TAP_SOURCE}">Mac audio tap (untested on a phone)</option>
+                </select>
+              </label>
+              <p class="field-note">Phone listens with this phone's microphone instead of the glasses. It has not been tested on real hardware, needs the Even app's phone-microphone permission, and cannot tell who is speaking. Use it as a fallback, or to see whether a freeze follows the glasses audio.</p>
+              <div id="tap-panel" class="tap-panel" hidden>
+                <p class="field-note">Mac audio tap is for calls you take on a Mac with headphones, where the glasses hear neither side. A helper on the Mac sends the call audio (the other party) and the Mac microphone (you) to this phone over the local network, encrypted with the pairing code. The glasses microphone stays off. On the Mac, in the Helix folder, run "npm run tap" and type the code it prints here. The Mac captures only while Helix is listening. For tap audio the far-field noise reduction below is replaced by near-field; Off stays off. Not tested on a phone yet: the Even app may refuse this kind of local connection (docs/AUDIO_TAP.md).</p>
+                <label for="tap-code">Pairing code from the Mac helper
+                  <input id="tap-code" type="password" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="80" placeholder="six groups of five characters" />
+                </label>
+                <p id="tap-code-status" class="field-note key-test-status" role="status" aria-live="polite" data-state="idle"></p>
+                <label for="tap-mode">How the Mac reaches this phone
+                  <select id="tap-mode">
+                    <option value="auto">Try both (default)</option><option value="wifi">Same Wi-Fi (helix-tap.local)</option><option value="hotspot">Mac on this iPhone's Personal Hotspot (Wi-Fi or USB)</option>
+                  </select>
+                </label>
+                <label class="toggle" for="tap-save-code"><input id="tap-save-code" type="checkbox" /><span>Save the pairing code on this phone<small>Uses Even App plugin local storage, like saved API keys; not Keychain or encrypted storage. Off: the code is kept in memory until Helix closes.</small></span></label>
+                <div class="key-test-row">
+                  <button id="tap-reconnect" class="button button-secondary button-small" type="button">Reconnect</button>
+                  <p id="tap-state" class="field-note key-test-status" role="status" aria-live="polite" data-state="idle">Enter the pairing code shown by the Mac helper.</p>
+                </div>
+                <p id="tap-capture" class="field-note" role="status" aria-live="polite" hidden></p>
+              </div>
+            </section>
+            <section class="config-group" aria-labelledby="speech-title">
+              <div class="config-group-heading"><h3 id="speech-title">Speech recognition</h3><p>Tell the recogniser what to expect. A change takes effect at the next Connect; during a conversation, at the next quiet moment.</p></div>
+              <fieldset id="speech-languages" class="toggle-group speech-languages">
+                <legend>Languages spoken in your conversations</legend>
+                ${SPEECH_LANGUAGES.filter(item => item.listed).map(item => speechLanguageToggle(item.tag)).join("")}
+              </fieldset>
+              <p id="speech-languages-note" class="field-note"></p>
+              <label for="speech-accuracy">Accuracy
+                <select id="speech-accuracy">
+                  ${TRANSCRIPTION_ACCURACIES.map(id => `<option value="${id}">${SPEECH_ACCURACY_LABELS[id]}</option>`).join("")}
+                </select>
+              </label>
+              <p id="speech-accuracy-note" class="field-note"></p>
+              <label for="speech-noise">Noise reduction
+                <select id="speech-noise">
+                  <option value="far_field">Far-field (glasses in a room)</option><option value="near_field">Near-field (microphone close to the mouth)</option><option value="off">Off</option>
+                </select>
+              </label>
+              <p class="field-note">OpenAI cleans the audio before recognising it. Far-field is its setting for microphones away from the speaker. Try Off if a distant or quiet speaker goes missing. OpenAI Realtime transcription only.</p>
+              ${toggle("speech-keywords", "Spelling hints from People and this conversation", "Names from the People tab and terms explained in the current conversation are sent to OpenAI with the audio as hints for spelling names. At most 40 short terms. OpenAI Realtime transcription only.")}
+              ${toggle("speech-silence-gate", "Pause the audio upload during silence", "On (default): nothing is sent while nobody speaks, which saves data and battery. Turn off to send everything if the start of a sentence or a quiet speaker goes missing. OpenAI Realtime transcription only.")}
             </section>
 
             <section class="config-group" aria-labelledby="diagnostics-title" data-no-persist>
@@ -1843,12 +2097,6 @@ export function companionMarkup(rehearsalScripts: readonly RehearsalScriptOption
                 </select>
               </label>
               <p class="field-note">A longer pause puts less load on the glasses link; captions on the glasses update more slowly. Try it if Helix freezes.</p>
-              <label for="mic-source">Microphone
-                <select id="mic-source" data-no-persist>
-                  <option value="glasses">Glasses (default)</option><option value="phone">Phone (untested on hardware)</option>
-                </select>
-              </label>
-              <p class="field-note">Phone listens with this phone's microphone instead of the glasses. It has not been tested on real hardware, needs the Even app's phone-microphone permission, and cannot tell who is speaking. Use it as a fallback, or to see whether a freeze follows the glasses audio.</p>
               <label class="toggle" for="sdk-audio-log"><input id="sdk-audio-log" type="checkbox" data-no-persist /><span>Let the Even SDK log every audio frame<small>Off by default: the SDK writes each microphone frame to the console, which the Even app forwards to the phone. Turn on only to compare; the log lines "mic" and "mic-sdk" show the cost.</small></span></label>
               <p id="diagnostics-last-exit" class="diagnostics-last-exit" hidden></p>
               <div id="diagnostics-log" class="diagnostics-log" role="log" hidden></div>
@@ -2009,6 +2257,121 @@ export function answerMetaLine(meta: AnswerMeta | undefined, fallback?: string):
   return parts.join(" · ");
 }
 
+/** Phone note under an answer the provider cut short (`answer.completed` with `partial`). */
+export const CUT_OFF_NOTE = "Cut off: the provider stopped early. This is what arrived.";
+
+/** One headed group of suggested questions on the Q&A tab. */
+export interface SuggestionGroup {
+  readonly heading: string;
+  /** Shown above the list. */
+  readonly note: string;
+  /** Shown instead of the list while the group is empty. */
+  readonly empty: string;
+  /** What a tap does, for the accessible name ("Ask Helix"). */
+  readonly tapLabel: string;
+  /** Open questions first, the ones already said aloud last. */
+  readonly items: readonly CopilotSuggestion[];
+  /**
+   * What a tap does. "ask" (default): send the question to Helix. "said" (v0.16, lines to say): mark the
+   * line as said; nothing is sent.
+   */
+  readonly action?: "ask" | "said";
+  /** Label on an item that is done: "Asked" (default) or "Said". */
+  readonly doneLabel?: string;
+}
+const SDK_KIND_LABELS = (conversationSdk as unknown as { SUGGESTION_KIND_LABELS?: Readonly<Record<string, string>> }).SUGGESTION_KIND_LABELS;
+const kindLabel = (kind: "they-ask" | "ask-them") => SDK_KIND_LABELS?.[kind] ?? (kind === "they-ask" ? "They may ask" : "Ask them");
+const askedLast = (items: readonly CopilotSuggestion[]) => [...items.filter(item => !item.askedAt), ...items.filter(item => item.askedAt)];
+const labelCase = (text: string) => { const lower = text.trim().toLowerCase(); return lower.charAt(0).toUpperCase() + lower.slice(1); };
+/** Candidate mode: the SDK prefixes `why` with the kind; the group heading already says it. */
+export function suggestionWhyText(why: string | undefined): string {
+  return (why ?? "").replace(/^\s*(they may ask|ask them)\s*[:\-–—]\s*/iu, "").trim();
+}
+
+/**
+ * Q&A tab groups for a mode. Interviewer: probes to ask the candidate. Candidate (`interviewee`):
+ * what the interviewer may ask next and what the candidate could ask, by the SDK's optional `kind`
+ * ("they-ask" | "ask-them", absent = ask-them). Every other mode: one group named by the mode's ask label.
+ * Lines to say (kind "say", v0.16) come first under "Say next" in any mode.
+ */
+export function suggestionGroups(mode: string | undefined, all: readonly CopilotSuggestion[]): SuggestionGroup[] {
+  const profile = modeProfile(mode);
+  // v0.16: lines to say (kind "say") are their own group whatever the mode; a tap marks one as said.
+  const lines = all.filter(item => item.kind === "say"), suggestions = all.filter(item => item.kind !== "say");
+  const sayNext: SuggestionGroup = { heading: SAY_NEXT_TITLE, tapLabel: "Mark as said", action: "said", doneLabel: "Said", items: askedLast(lines),
+    note: "Lines you can read out as they are. Tap one when you have said it; hold or use Copy to copy.",
+    empty: "Lines you can say next appear here as the conversation develops." };
+  if (lines.length) return suggestions.length ? [sayNext, ...questionGroups(profile, suggestions)] : [sayNext];
+  // Nothing yet in a mode whose suggestions are lines (Meeting, Learning, Social, Partner).
+  if (!suggestions.length && profile.sayLines === true) return [sayNext];
+  return questionGroups(profile, suggestions);
+}
+function questionGroups(profile: ReturnType<typeof modeProfile>, suggestions: readonly CopilotSuggestion[]): SuggestionGroup[] {
+  const say = "Tap to ask Helix instead; hold or use Copy to copy.";
+  if (profile.id === "interviewee") {
+    const theirs = suggestions.filter(item => (item as { kind?: string }).kind === "they-ask");
+    const mine = suggestions.filter(item => (item as { kind?: string }).kind !== "they-ask");
+    const they: SuggestionGroup = { heading: kindLabel("they-ask"), tapLabel: "Get a reply from Helix", items: askedLast(theirs),
+      note: "Questions the interviewer may ask next. Tap one to get a reply you could give; hold or use Copy to copy.",
+      empty: "Questions the interviewer is likely to ask next appear here as the interview develops." };
+    const ask: SuggestionGroup = { heading: kindLabel("ask-them"), tapLabel: "Ask Helix", items: askedLast(mine),
+      note: `Questions you could ask the interviewer. ${say}`,
+      empty: "Questions worth asking the interviewer appear here as the interview develops." };
+    // Only the groups that have something, in the order the interview needs them; both headings while empty.
+    return theirs.length && !mine.length ? [they] : !theirs.length && mine.length ? [ask] : [they, ask];
+  }
+  if (profile.id === "interviewer") {
+    return [{ heading: "Probes to ask", tapLabel: "Ask Helix", items: askedLast(suggestions),
+      note: `Follow-up probes for the candidate. Say one aloud. ${say}`,
+      empty: "Follow-up probes for the candidate appear here as the interview develops." }];
+  }
+  return [{ heading: labelCase(profile.askLabel) || "Ask them", tapLabel: "Ask Helix", items: askedLast(suggestions),
+    note: `Say these to the other person. ${say}`,
+    empty: "Questions worth asking the other person appear here as the conversation develops." }];
+}
+
+/** v0.16: the snapshot with the lines the wearer tapped as said marked so (`askedAt`). Same object when nothing changes. */
+export function withSaidLines(snapshot: PresentationSnapshot, said: ReadonlyMap<string, string>): PresentationSnapshot {
+  if (!said.size || !snapshot.suggestions.some(item => !item.askedAt && said.has(item.id))) return snapshot;
+  return { ...snapshot, suggestions: snapshot.suggestions.map(item => !item.askedAt && said.has(item.id) ? { ...item, askedAt: said.get(item.id)! } : item) };
+}
+
+/** v0.16.1 Setup "Accuracy" option labels. */
+export const SPEECH_ACCURACY_LABELS: Readonly<Record<typeof TRANSCRIPTION_ACCURACIES[number], string>> = { fast: "Fast (words soonest)", balanced: "Balanced", accurate: "Accurate (words later)" };
+function speechLanguageToggle(tag: string): string {
+  const id = `speech-language-${tag.toLowerCase().replace(/[^a-z0-9]/gu, "-")}`;
+  return `<label class="toggle" for="${id}"><input id="${id}" type="checkbox" data-speech-language="${escapeHtml(tag)}" /><span>${escapeHtml(speechLanguageLabel(tag))}</span></label>`;
+}
+/**
+ * v0.16.1 Setup "Speech recognition": the notes under the language list and the accuracy choice, for the
+ * ticked languages and the selected transcription. They say what is sent and what is not known; `single`
+ * marks the one case that loses speech (one language ticked, so anything else is not expected).
+ */
+export function speechSetupNotes(languages: readonly string[], provider: string, accuracy: string): { readonly languages: string; readonly single: boolean; readonly accuracy: string } {
+  const tags = cleanSpeechLanguages(languages), names = tags.map(speechLanguageLabel);
+  const joined = names.length <= 1 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)!}`;
+  const expects = tags.length === 0 ? "No language is ticked: recognition gets no hint and follows whatever is spoken. Ticking the languages you speak usually helps."
+    : tags.length === 1 ? `Recognition expects ${joined} only. Speech in any other language may be written wrongly or left out. Tick every language spoken in your conversations.`
+    : `Recognition expects ${joined}, including switches inside a sentence.`;
+  const how = provider === "openai-realtime" ? ""
+    : provider === "openai-transcribe" ? " GPT Transcribe takes no language setting: it detects the language of each segment itself."
+    : provider === "deepgram" ? " Deepgram is asked for English alone, or for its multilingual mode in every other case; whether that mode covers each ticked language has not been checked."
+    : provider === "soniox" ? (tags.length ? " Sent to Soniox as language hints; it still writes other languages it hears." : " Soniox identifies the language itself.")
+    : tags.length === 1 ? "" : " This model takes one language at most, so it detects the language of each segment itself.";
+  const level = cleanTranscriptionAccuracy(accuracy), delay = transcriptionDelay(level);
+  const effect = level === "fast" ? `Words appear soonest (delay "${delay}", as in earlier versions).`
+    : `The model waits longer before it writes words (delay "${delay}"). OpenAI says a higher delay can improve accuracy at the cost of latency; how much of either on the glasses has not been measured.`;
+  if (provider === "soniox") {
+    const wait = level === "accurate" ? "2" : level === "balanced" ? "1.2" : "0.8";
+    return { languages: expects + how, single: tags.length === 1,
+      accuracy: `Soniox writes words as they are spoken at every setting. This choice sets how long a pause ends a sentence: up to ${wait} s here. A longer wait splits sentences less often; answers and cues start that much later.` };
+  }
+  const scope = provider === "openai-realtime"
+    ? " If OpenAI rejects the setting, Helix drops it, keeps transcribing and notes it in Diagnostics. For text only after each finished sentence, choose GPT Transcribe under Transcription."
+    : " Has no effect with the selected transcription: it applies to OpenAI Realtime only.";
+  return { languages: expects + how, single: tags.length === 1, accuracy: effect + scope };
+}
+
 export function retrievalNote(meta: AnswerMeta | undefined): string | undefined {
   if (!meta) return;
   const { searchedEntries, matched, webUsed } = meta.retrieval;
@@ -2028,12 +2391,44 @@ export function mascotStateFor(snapshot: Pick<PresentationSnapshot, "status" | "
   return "idle";
 }
 
-function panelSignature(tab: CompanionTab, snapshot: PresentationSnapshot): string {
+/** Copilot tabs whose content is built from the snapshot (renderPanel). */
+const COPILOT_PANELS = ["concepts", "summary", "qa", "checks"] as const satisfies readonly CompanionTab[];
+
+/**
+ * Decides when a copilot panel is rebuilt. A hidden tab's panel is neither signed nor built: it is
+ * marked stale and built when the tab is shown. A shown one is built when its signature changed.
+ */
+export class PanelGate {
+  private readonly signatures = new Map<string, string>();
+  private readonly stale = new Set<string>();
+  /** True when the panel must be rebuilt now. `signature` is only called for a shown tab. */
+  public due(tab: string, shown: boolean, signature: () => string): boolean {
+    if (!shown) { this.stale.add(tab); return false; }
+    this.stale.delete(tab);
+    const next = signature();
+    if (this.signatures.get(tab) === next) return false;
+    this.signatures.set(tab, next);
+    return true;
+  }
+  /** The tab was skipped while hidden since it was last shown. */
+  public isStale(tab: string): boolean { return this.stale.has(tab); }
+}
+
+/** The mirror screen is rebuilt unless it is already painted, was visible before, and is scrolled out of view. */
+export function shouldPaintMirror(state: { readonly offscreen: boolean; readonly wasHidden: boolean; readonly painted: boolean }): boolean {
+  return !(state.offscreen && !state.wasHidden && state.painted);
+}
+
+export function panelSignature(tab: CompanionTab, snapshot: PresentationSnapshot): string {
   const connected = ACTIVE.includes(snapshot.status);
   switch (tab) {
-    case "concepts": return JSON.stringify([snapshot.concepts, snapshot.feed.filter(item => item.kind === "transcript").map(item => item.id)]);
+    case "concepts": {
+      // What renderConcepts reads from the feed: whether each concept's transcript line is still there.
+      const ids = snapshot.concepts.some(concept => concept.transcriptId) ? new Set(snapshot.feed.map(item => item.id)) : undefined;
+      return JSON.stringify([snapshot.concepts, snapshot.concepts.map(concept => !!concept.transcriptId && !!ids?.has(concept.transcriptId))]);
+    }
     case "summary": return JSON.stringify([snapshot.summary ?? null, snapshot.notebook?.todos, snapshot.notebook?.notes, snapshot.glasses.mode, connected]);
-    case "qa": return JSON.stringify([snapshot.suggestions, snapshot.asks, connected,
+    case "qa": return JSON.stringify([snapshot.suggestions, snapshot.asks, connected, snapshot.cues ?? [], snapshot.cuesEnabled === true, modeProfile(snapshot.glasses.mode).id,
       snapshot.feed.filter(item => item.kind === "question").map(item => [item.id, item.questionKind, item.body])]);
     case "checks": return JSON.stringify([snapshotClaims(snapshot), (snapshot as PresentationSnapshot & { verifying?: readonly string[] }).verifying ?? [], snapshot.conflicts, snapshot.verifications, snapshot.factChecks]);
     default: return "";
@@ -2080,17 +2475,34 @@ export function panelScrollTop(metrics: { readonly scrollTop: number; readonly p
   return overshoot > 1 ? Math.max(0, metrics.scrollTop - overshoot) : undefined;
 }
 
-function feedItemSignature(item: FeedItem, meta?: AnswerMeta): string {
+/**
+ * JSON of a snapshot array / object, serialized once per reference. The presentation keeps the
+ * same sources, memory sources and meta objects between snapshots and replaces them on change.
+ */
+const jsonByReference = new WeakMap<object, string>();
+function stableJson(value: object): string {
+  let json = jsonByReference.get(value);
+  if (json === undefined) { json = JSON.stringify(value); jsonByReference.set(value, json); }
+  return json;
+}
+
+export function feedItemSignature(item: FeedItem, meta?: AnswerMeta): string {
   return [
     item.kind,
+    item.partial ? "cut-off" : "",
     item.label,
     item.body,
     item.meta ?? "",
     item.streaming ? "streaming" : "settled",
-    JSON.stringify(item.sources ?? []),
-    JSON.stringify(item.memorySources ?? []),
-    meta ? JSON.stringify(meta) : "",
+    item.sources ? stableJson(item.sources) : "[]",
+    item.memorySources ? stableJson(item.memorySources) : "[]",
+    meta ? stableJson(meta) : "",
   ].join("\u001f");
+}
+
+/** Status line while the Mac audio tap is the audio source: the same copy, except that it names what Helix listens through. */
+export function tapStatusDetail(status: string, error?: string): string {
+  return !error && status === "listening" ? "Listening through the Mac audio tap" : statusDetail(status, error);
 }
 
 export function statusDetail(status: string, error?: string): string {

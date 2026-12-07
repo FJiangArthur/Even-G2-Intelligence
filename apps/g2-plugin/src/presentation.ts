@@ -2,7 +2,7 @@ import type {
   GatewayEvent, FactCheckResult, RetrievedMemory, ContextInsight,
   AnswerMeta, CopilotAsk, CopilotConcept, CopilotConflict, CopilotSuggestion, CopilotSummary,
   CopilotPerson, UsageKind, UsageRecord, VerificationResult,
-  CopilotClaim, HudMirror, SessionNote, TodoItem,
+  CopilotClaim, CopilotCue, HudMirror, SessionNote, TodoItem,
 } from "@helix/conversation-sdk";
 import type { GlassesConversationState, NoteDeliveryState } from "./glasses-renderer";
 
@@ -30,6 +30,10 @@ export interface FeedItem {
   readonly speakerRole?: SpeakerRole;
   readonly questionKind?: FeedQuestionKind;
   readonly occurredAt?: string;
+  /** Answers: the provider cut it short; the body is what arrived. */
+  readonly partial?: boolean;
+  /** Questions: an automatic answer (or answer key) has started for it. */
+  readonly answered?: boolean;
 }
 
 /** Phone tabs. Only the phone shows copilot output; glasses stay answer-first. */
@@ -51,6 +55,10 @@ export function speakerName(label: string | undefined, role: SpeakerRole | undef
  * merge into one paragraph; the live partial joins the open paragraph when the speaker matches.
  * Only a speaker change or a question/answer card closes a paragraph. Side cards (insight, note,
  * fact check, error) that arrive mid-paragraph are placed right after it so speech keeps flowing.
+ * A long single-speaker stretch is split at fixed wall-clock windows (PARAGRAPH_WINDOW_MINUTES),
+ * once PARAGRAPH_SPLIT_SEGMENTS finals of that stretch precede the line. A boundary depends only on
+ * the two lines around it, never on where the previous paragraph began, so trimming the head of the
+ * feed (FEED_LIMIT) can change the first paragraph only: every later `para:<id>` stays put.
  */
 export type FeedBlock =
   | { readonly type: "paragraph"; readonly id: string; readonly speaker: string; readonly role: SpeakerRole;
@@ -60,10 +68,25 @@ type ParagraphBlock = Extract<FeedBlock, { type: "paragraph" }>;
 
 export const PARTIAL_TRANSCRIPT_ID = "transcript-partial";
 const INTERRUPTING_KINDS: ReadonlySet<FeedKind> = new Set<FeedKind>(["question", "answer"]);
+/** Finals of one speaker's stretch that must precede a line before a new clock window can start a paragraph. */
+export const PARAGRAPH_SPLIT_SEGMENTS = 12;
+/** Width of the fixed wall-clock windows a long stretch is cut on. Must divide 60. */
+export const PARAGRAPH_WINDOW_MINUTES = 2;
+/** Clock window of an ISO timestamp ("2026-11-08T20:" + window index within the hour), or undefined when the line has no time. */
+function clockWindow(occurredAt: string | undefined): string | undefined {
+  if (!occurredAt || occurredAt.length < 16) return undefined;
+  const minute = Number(occurredAt.slice(14, 16));
+  return Number.isInteger(minute) ? `${occurredAt.slice(0, 14)}${Math.floor(minute / PARAGRAPH_WINDOW_MINUTES)}` : undefined;
+}
 
 export function feedBlocks(feed: readonly FeedItem[]): FeedBlock[] {
   const blocks: FeedBlock[] = [];
   let open: ParagraphBlock | undefined;
+  // Segments of the open paragraph (the same array as open.segments, appended in place).
+  let segments: FeedItem[] = [];
+  // Finals in the current same-speaker stretch (across its split paragraphs), and the last of them.
+  let stretch = 0;
+  let previous: FeedItem | undefined;
   let deferred: FeedBlock[] = [];
   const close = () => {
     if (open) blocks.push(open);
@@ -80,9 +103,18 @@ export function feedBlocks(feed: readonly FeedItem[]): FeedBlock[] {
     }
     if (!item.body.trim()) continue;
     const speaker = item.speaker ?? speakerName(item.label, item.speakerRole);
-    if (open && open.speaker === speaker) { open = { ...open, segments: [...open.segments, item] }; continue; }
-    close();
-    open = { type: "paragraph", id: `para:${item.id}`, speaker, role: item.speakerRole ?? "unknown", segments: [item] };
+    if (open && open.speaker === speaker) {
+      const before = stretch >= PARAGRAPH_SPLIT_SEGMENTS ? clockWindow(previous?.occurredAt) : undefined;
+      const now = before === undefined ? undefined : clockWindow(item.occurredAt);
+      stretch++; previous = item;
+      if (before === undefined || now === undefined || now === before) { segments.push(item); continue; }
+      close();
+    } else {
+      close();
+      stretch = 1; previous = item;
+    }
+    segments = [item];
+    open = { type: "paragraph", id: `para:${item.id}`, speaker, role: item.speakerRole ?? "unknown", segments };
   }
   if (partial?.body.trim()) {
     const speaker = partial.speaker ?? speakerName(partial.label, partial.speakerRole);
@@ -116,12 +148,22 @@ export interface UsageTotals extends UsageBucket {
   readonly byKind: Partial<Record<UsageKind, UsageBucket>>;
 }
 
+/** v0.16 heading of a line to say (CopilotSuggestion.kind "say") on the phone: Q&A group and peek strip. */
+export const SAY_NEXT_TITLE = "Say next";
+
+/** Feed label of the reply to a manual context request ("last few sentences" / "whole conversation"). */
+export const LINE_ANSWER_LABEL = "Helix · say next";
+const CONTEXT_REQUEST_LABELS: readonly string[] = ["Local context", "Whole conversation"];
+function isContextRequest(question: { readonly speaker?: string; readonly trigger?: string } | undefined): boolean {
+  return question?.trigger === "manual" && CONTEXT_REQUEST_LABELS.includes(question.speaker ?? "");
+}
+
 /** Newest copilot item, for the cross-tab peek strip. `seq` increases per peek. */
 export interface PresentationPeek {
   readonly seq: number;
   readonly id: string;
   readonly tab: CompanionTab;
-  readonly kind: "concept" | "conflict" | "ask" | "verification" | "suggestion";
+  readonly kind: "concept" | "conflict" | "ask" | "verification" | "suggestion" | "cue";
   readonly title: string;
   readonly text: string;
 }
@@ -164,9 +206,24 @@ export interface PresentationSnapshot {
   readonly verifying: readonly string[];
   /** Notes mode notebook of the live session (absent until something was captured). */
   readonly notebook?: NotebookView;
+  /**
+   * "hud": this snapshot was emitted only because the glasses mirror changed (setHud). The glasses
+   * renderer has nothing new to draw for it. Absent on every other emit and on snapshot().
+   */
+  readonly reason?: "hud";
+  /** v0.17 live cues of the session (oldest first, bounded to 100, unique by id). Optional so older snapshot literals stay valid. */
+  readonly cues?: readonly CopilotCue[];
+  /** Setup → Live cues is on: cues take the glasses pop-ups from concepts and lookups. */
+  readonly cuesEnabled?: boolean;
 }
 
-const LIMITS = { concepts: 100, conflicts: 50, asks: 50, verifications: 50, factChecks: 50, answerMeta: 100, people: 100 } as const;
+/** Question ids whose saved-knowledge sources are kept for the answer cards. */
+export const MEMORY_SOURCE_LIMIT = 50;
+const LIMITS = { concepts: 100, conflicts: 50, asks: 50, verifications: 50, factChecks: 50, answerMeta: 100, people: 100, cues: 100 } as const;
+/** Cue sources are shown as links on the phone: http(s) only, no credentials, no control characters. */
+function safeSource(source: { readonly url: string }): boolean {
+  try { const url = new URL(source.url); return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password && !/[\u0000-\u0020\u007f]/u.test(source.url); } catch { return false; }
+}
 const emptyBucket = (): UsageBucket => ({ costUsd: 0, unknownCostCount: 0, inputTokens: 0, outputTokens: 0, requests: 0 });
 const emptyUnseen = (): Record<CompanionTab, number> => ({ answers: 0, concepts: 0, summary: 0, qa: 0, checks: 0, people: 0, history: 0, knowledge: 0, setup: 0 });
 function addUsage(bucket: UsageBucket, record: UsageRecord): UsageBucket {
@@ -185,8 +242,14 @@ function upsertById<T extends { readonly id: string }>(list: T[], item: T, limit
   return { list: next.length > limit ? next.slice(-limit) : next, added: true };
 }
 const ACTIVE_STATUSES = ["connected", "listening", "paused"];
+/** Statuses that end the session (or the attempt): only these clear the glasses answer. */
+const ENDING_STATUSES = ["failed", "stopped", "exited", "ready"];
 
 export type PresentationListener = (snapshot: PresentationSnapshot) => void;
+
+/** SDK error codes that never concern an answer in flight: the transcription-backlog notice, and a
+ * manual ask refused before any answer text. Every other non-fatal code may be the answer's own failure. */
+const NOT_ANSWER_ERROR_CODES: readonly string[] = ["conversation-busy", "context-empty"];
 
 export class ConversationPresentation {
   private status = "ready";
@@ -208,6 +271,8 @@ export class ConversationPresentation {
   private concepts: CopilotConcept[] = [];
   private conflicts: CopilotConflict[] = [];
   private suggestions: CopilotSuggestion[] = [];
+  /** v0.16: lines the wearer marked as said on the phone (suggestion id -> when). */
+  private readonly saidLines = new Map<string, string>();
   private asks: CopilotAsk[] = [];
   private verifications: VerificationResult[] = [];
   private factChecks: FactCheckResult[] = [];
@@ -226,6 +291,35 @@ export class ConversationPresentation {
   // ---- Notes mode: to-do list + running notes ----
   private notebook?: NotebookView;
   private notebookSeq = 0;
+  private noticeSeq = 0;
+  // ---- v0.17 live cues ----
+  private cues: CopilotCue[] = [];
+  private cuesOn = false;
+
+  /**
+   * A finished live cue (delivered once by the copilot). Kept for the phone Cues list and offered to the
+   * glasses, whose scheduler decides whether and when it pops up. A repeated id replaces the stored cue.
+   */
+  public applyCue(cue: CopilotCue): void {
+    const title = cue.title?.replace(/\s+/gu, " ").trim(), body = cue.body?.replace(/\s+/gu, " ").trim() ?? "";
+    if (!cue.id || !title) return;
+    const stored: CopilotCue = { ...structuredClone(cue), title, body, sources: (cue.sources ?? []).filter(safeSource).map(source => ({ ...source })),
+      spokenAt: Number.isFinite(cue.spokenAt) ? cue.spokenAt : Date.now() };
+    const result = upsertById(this.cues, stored, LIMITS.cues);
+    this.cues = result.list;
+    if (result.added) {
+      this.unseen.qa++;
+      this.setPeek({ id: cue.id, tab: "qa", kind: "cue", title, text: body });
+    }
+    this.emit();
+  }
+
+  /** Setup → Live cues (or the mode preset) changed. Kept across reset(), like the mode. */
+  public setCuesEnabled(enabled: boolean): void {
+    if (this.cuesOn === enabled) return;
+    this.cuesOn = enabled;
+    this.emit();
+  }
 
   /**
    * Notes mode: the notebook changed. `confirmation` is the one-line glasses confirmation of a to-do
@@ -247,7 +341,7 @@ export class ConversationPresentation {
       && previous.caption === mirror.caption && previous.menuOpen === mirror.menuOpen && previous.selection === mirror.selection
       && previous.lastGesture === mirror.lastGesture) return;
     this.hud = { ...mirror };
-    this.emit();
+    this.emit("hud");
   }
 
   /** Checkable claims (deduped by id and by normalized text; newest wording wins, position kept). */
@@ -360,12 +454,34 @@ export class ConversationPresentation {
   /** Replaces the suggestion list; only ids not shown before count as new. */
   public setSuggestions(items: readonly CopilotSuggestion[]): void {
     const known = new Set(this.suggestions.map(item => item.id));
-    const fresh = items.filter(item => !known.has(item.id));
-    this.suggestions = structuredClone([...items]);
+    // v0.16: a line the wearer marked as said stays said when the copilot sends its list again.
+    for (const id of this.saidLines.keys()) if (!items.some(item => item.id === id)) this.saidLines.delete(id);
+    const next = structuredClone([...items]).map(item => {
+      const saidAt = item.askedAt ? undefined : this.saidLines.get(item.id);
+      return saidAt ? { ...item, askedAt: saidAt } : item;
+    });
+    // A suggestion that was already said aloud is not news.
+    const fresh = next.filter(item => !known.has(item.id) && !item.askedAt);
+    this.suggestions = next;
     this.unseen.qa += fresh.length;
     const first = fresh[0];
-    if (first) this.setPeek({ id: first.id, tab: "qa", kind: "suggestion", title: "Suggested question", text: first.question });
+    // A line to say (kind "say") is announced as such; every other kind is a question.
+    if (first) this.setPeek({ id: first.id, tab: "qa", kind: "suggestion", title: first.kind === "say" ? SAY_NEXT_TITLE : "Suggested question", text: first.question });
     this.emit();
+  }
+
+  /**
+   * v0.16: the wearer tapped a line to say (CopilotSuggestion.kind "say") on the phone. The line is marked
+   * as said (`askedAt`), so the phone strikes it out and the glasses stop offering it. Nothing is asked of
+   * Helix. False when the id is unknown or the suggestion was already said.
+   */
+  public markSuggestionSaid(id: string, at: string = new Date().toISOString()): boolean {
+    const item = this.suggestions.find(entry => entry.id === id);
+    if (!item || item.askedAt) return false;
+    this.saidLines.set(id, at);
+    this.suggestions = this.suggestions.map(entry => entry.id === id ? { ...entry, askedAt: at } : entry);
+    this.emit();
+    return true;
   }
 
   /** Upsert by id: pending first, then done/failed. */
@@ -455,7 +571,13 @@ export class ConversationPresentation {
   }
 
   public setMemorySources(items: RetrievedMemory[], questionId?: string): void {
-    this.memorySources.set(questionId ?? "", structuredClone(items));
+    // The answer card reads the entry, the score and the session's id / title / source only; the saved
+    // session's summary, facts, people, to-dos and notes are not kept per answer.
+    const key = questionId ?? "";
+    this.memorySources.delete(key);
+    this.memorySources.set(key, items.map(({ entry, session, score }) => ({ entry: structuredClone(entry), score,
+      session: { id: session.id, source: session.source, title: session.title, startedAt: session.startedAt, updatedAt: session.updatedAt } })));
+    while (this.memorySources.size > MEMORY_SOURCE_LIMIT) this.memorySources.delete(this.memorySources.keys().next().value!);
   }
   public applyFactCheck(result: FactCheckResult, eligibleForGlasses = false): void {
     if (!ACTIVE_STATUSES.includes(this.status)) return;
@@ -494,6 +616,26 @@ export class ConversationPresentation {
       answerResetRevision: (this.glasses.answerResetRevision ?? 0) + 1 };
   }
 
+  /**
+   * A provider failure mid-stream ends the answer: no `answer.completed` follows it, so without this
+   * the answer would count as streaming until the next one (no cues, no web-check correction, a phone
+   * item stuck on "answering"). The text stays on screen, marked as cut off.
+   *
+   * The SDK error event names no answer or lane, so the code decides (see NOT_ANSWER_ERROR_CODES). If
+   * the error was a transcription failure after all, the answer's next delta or its completion puts
+   * the answer back to its real state: both rebuild the feed item and the glasses answer from scratch.
+   */
+  private cutOffStreamingAnswer(): void {
+    const answer = this.glasses.answer;
+    if (!answer?.streaming) return;
+    const item = answer.id ? this.feed.find(entry => entry.id === answer.id && entry.kind === "answer" && entry.streaming) : undefined;
+    if (item) {
+      this.upsert({ ...item, streaming: false, partial: true, label: "Helix · answer cut off" });
+      this.unseen.answers++;
+    }
+    this.glasses = { ...this.glasses, answer: { ...answer, streaming: false, partial: true } };
+  }
+
   private acceptsAnswer(answerId: string, questionId?: string): boolean {
     if (this.retiredAnswers.has(answerId) || (questionId !== undefined && this.retiredQuestions.has(questionId))) return false;
     if (this.waitingForManual) return false;
@@ -524,6 +666,8 @@ export class ConversationPresentation {
       claims: [...this.claims],
       verifying: [...this.verifying.keys()],
       ...(this.notebook ? { notebook: this.notebook } : {}),
+      cues: [...this.cues],
+      cuesEnabled: this.cuesOn,
     };
   }
 
@@ -533,22 +677,40 @@ export class ConversationPresentation {
     return () => this.listeners.delete(listener);
   }
 
+  /**
+   * Only a session-ending status clears the glasses answer. An error with any other status is
+   * transient (busy, a failed retry, a copilot failure): the request that was waiting is over, the
+   * answer on screen stays, and the glasses show the message as a brief notice.
+   */
   public setStatus(status: string, error?: string): void {
-    if (error || ["failed", "stopped", "exited", "ready"].includes(status)) {
+    const ending = ENDING_STATUSES.includes(status);
+    if (ending) {
       this.glasses = { ...this.glasses, cue: undefined, manualPending: false };
       this.retireAnswer();
+    } else if (error) {
+      this.glasses = { ...this.glasses, manualPending: false };
+    }
+    if (ending || error) {
       this.manualQuestionId = undefined;
       this.waitingForManual = false;
     }
     this.status = status;
     this.error = error;
-    this.glasses = { ...this.glasses, status, error };
+    this.glasses = { ...this.glasses, status, error: ending ? error : undefined,
+      notice: !ending && error ? { id: ++this.noticeSeq, text: error } : undefined };
     this.emit();
   }
 
   /** Phone-only informational card (e.g. model fallback). */
   public notice(id: string, label: string, body: string): void {
     this.upsert({ id, kind: "note", label, body });
+    this.emit();
+  }
+
+  /** Removes a notice card once what it reported is over. */
+  public clearNotice(id: string): void {
+    if (!this.feed.some(item => item.id === id && item.kind === "note")) return;
+    this.remove(id);
     this.emit();
   }
 
@@ -571,6 +733,7 @@ export class ConversationPresentation {
     this.questionOrder.length = 0;
     this.summary = undefined;
     this.concepts = []; this.conflicts = []; this.suggestions = []; this.asks = [];
+    this.saidLines.clear();
     this.verifications = []; this.factChecks = [];
     this.answerMeta.clear(); this.usageIds.clear();
     this.usage = { ...emptyBucket(), byKind: {} };
@@ -580,6 +743,7 @@ export class ConversationPresentation {
     this.people = [];
     this.claims = []; this.verifying.clear();
     this.notebook = undefined;
+    this.cues = [];
     this.emit();
   }
 
@@ -613,7 +777,7 @@ export class ConversationPresentation {
         });
         this.glasses = {
           ...this.glasses,
-          error: undefined,
+          error: undefined, notice: undefined,
         };
         break;
       }
@@ -630,7 +794,7 @@ export class ConversationPresentation {
         });
         this.glasses = {
           ...this.glasses,
-          error: undefined,
+          error: undefined, notice: undefined,
         };
         break;
       }
@@ -638,7 +802,7 @@ export class ConversationPresentation {
         if (this.retiredQuestions.has(event.questionId)) return;
         if (this.questions.has(event.questionId)) return;
         const manual = event.context.trigger === "manual";
-        const contextLabel = ["Local context", "Whole conversation"].includes(event.context.speaker.label);
+        const contextLabel = CONTEXT_REQUEST_LABELS.includes(event.context.speaker.label);
         const question = {
           text: event.text,
           speaker: event.context.speaker.label,
@@ -662,7 +826,8 @@ export class ConversationPresentation {
             ? `${event.context.speaker.label} · ${contextLabel ? "request" : "manual question"}`
             : questionKind === "you" ? "You asked" : "They asked",
           body: manual && contextLabel
-            ? (event.context.speaker.label === "Local context" ? "Help with the recent conversation." : "Help using the whole conversation.")
+            // v0.16: a context request returns a line the wearer can read aloud.
+            ? (event.context.speaker.label === "Local context" ? "A line to say about the last few sentences." : "A line to say from the whole conversation.")
             : event.text,
           meta: manual ? undefined : `${Math.round(event.confidence * 100)}% confidence`,
         });
@@ -678,7 +843,7 @@ export class ConversationPresentation {
           ...this.glasses,
           question,
           answer: undefined,
-          error: undefined,
+          error: undefined, notice: undefined,
         };
         break;
       }
@@ -688,13 +853,17 @@ export class ConversationPresentation {
         const id = event.answerId;
         const previous = this.feed.find((item) => item.id === id)?.body ?? "";
         const text = `${previous}${event.delta}`;
+        if (event.questionId) {
+          const asked = this.feed.find(item => item.id === event.questionId && item.kind === "question");
+          if (asked && !asked.answered) this.upsert({ ...asked, answered: true });
+        }
         this.upsert({ id, kind: "answer", label: "Helix · answering", body: text, streaming: true,
           memorySources: this.memorySources.get(event.questionId ?? "") });
         this.glasses = {
           ...this.glasses,
           question: this.questionFor(event.questionId),
           answer: { id: event.answerId, questionId: event.questionId, text, speaker: "Helix", streaming: true },
-          error: undefined,
+          error: undefined, notice: undefined,
         };
         break;
       }
@@ -706,7 +875,9 @@ export class ConversationPresentation {
         this.upsert({
           id: event.answerId,
           kind: "answer",
-          label: "Helix · answer",
+          // v0.16: the reply to a context request is a line to say, not an answer to a question.
+          label: event.partial ? "Helix · answer cut off" : isContextRequest(this.questionFor(event.questionId)) ? LINE_ANSWER_LABEL : "Helix · answer",
+          ...(event.partial ? { partial: true } : {}),
           body: event.text,
           meta: `${Math.round(event.context.latencyMs.totalMs)} ms`,
           memorySources: this.memorySources.get(event.questionId ?? ""),
@@ -714,8 +885,8 @@ export class ConversationPresentation {
         this.glasses = {
           ...this.glasses,
           question: this.questionFor(event.questionId),
-          answer: { id: event.answerId, questionId: event.questionId, text: event.text, speaker: "Helix", streaming: false },
-          error: undefined,
+          answer: { id: event.answerId, questionId: event.questionId, text: event.text, speaker: "Helix", streaming: false, ...(event.partial ? { partial: true } : {}) },
+          error: undefined, notice: undefined,
         };
         break;
       }
@@ -738,12 +909,13 @@ export class ConversationPresentation {
             speaker: "Helix",
             delivery: noteDelivery,
           },
-          error: undefined,
+          error: undefined, notice: undefined,
         };
         break;
       }
       case "error":
         this.glasses = { ...this.glasses, interaction: undefined };
+        if (!event.fatal && !NOT_ANSWER_ERROR_CODES.includes(event.code)) this.cutOffStreamingAnswer();
         this.upsert({
           id: event.eventId,
           kind: "error",
@@ -808,8 +980,8 @@ export class ConversationPresentation {
     return questionId === undefined ? undefined : this.questions.get(questionId);
   }
 
-  private emit(): void {
-    const snapshot = this.snapshot();
+  private emit(reason?: "hud"): void {
+    const snapshot: PresentationSnapshot = reason ? { ...this.snapshot(), reason } : this.snapshot();
     for (const listener of [...this.listeners]) listener(snapshot);
   }
 }

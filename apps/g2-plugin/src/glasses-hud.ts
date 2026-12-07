@@ -25,11 +25,18 @@
  * evenhub-simulator 0.9.5 font. Physical-glasses font acceptance is separate.
  *
  * AMBIENT display (default; "always-on" keeps everything above on screen all the time): during a
- * session the glasses are blank. An answer (THEY ASKED / ANSWER / ANSWER KEY, "Thinking…") or a
- * cue of the current mode (concept, lookup, conflict, fact verdict) pops up in the same title +
- * BODY style, pages by itself and disappears. Double-tap (the menu gesture) wakes the full HUD with
- * the MENU open; double-tap on the menu, or AMBIENT_IDLE_MS without a gesture, blanks it again.
- * The blank page is its own page (no frame border, no images) whose BODY still captures events.
+ * session the glasses are blank. An answer ("Thinking…" while it is requested) or a cue of the current
+ * mode (concept, lookup, conflict, fact verdict, the top suggestion) pops up, pages by itself and
+ * disappears. Double-tap (the menu gesture) wakes the full HUD with the MENU open; double-tap on the
+ * menu, or AMBIENT_IDLE_MS without a gesture, blanks it again.
+ * v0.16: the blank page is its own page with ONE text container over the whole canvas (HUD_AMBIENT_PANEL,
+ * 10 lines; no frame, no images, it captures the gestures). A pop-up is content only, with no title or
+ * prefix, centred in that container with leading spaces and blank lines (centreBlock). The page marker
+ * ("1/2"), a gesture hint and a problem ("! …") share its last line, and only when there is one to show.
+ * A streaming answer page stays top-left until the page is complete, so it is not re-centred per token.
+ * v0.17: live cues (SDK CopilotCue) join the same pop-up queue. One scheduler ranks every pop-up that is not
+ * an answer, ages a cue from when its words were spoken, paces pop-ups and holds them while the wearer
+ * speaks (see CUE_QUEUE). With live cues on, concept and lookup pop-ups give way to cues.
  */
 import { recordDiagnostic } from "./diagnostics";
 import {
@@ -47,12 +54,14 @@ import {
   TextContainerUpgrade,
 } from "@evenrealities/even_hub_sdk";
 import * as conversationSdk from "@helix/conversation-sdk";
-import { MODE_PROFILES, PICKER_MODES, modeProfile, todoShort } from "@helix/conversation-sdk";
-import type { CopilotClaim, CopilotConcept, HudMirror, VerificationResult } from "@helix/conversation-sdk";
+import { MODE_PROFILES, PICKER_MODES, cuePriority, modeProfile, todoShort } from "@helix/conversation-sdk";
+import type { CopilotClaim, CopilotConcept, CopilotSuggestion, CueType, HudMirror, VerificationResult } from "@helix/conversation-sdk";
 import { AnswerPager, pageReadingMs, paginateAnswer, type PageLayout } from "./answer-pager";
 import { blankImage, centeredImage, drawBitmap, encodeGrayPng, type GrayImage } from "./glasses-image";
 import { ICONS, MASCOT_FRAMES, modeIcon, textBitmap, type MascotState } from "./pixel-art";
+import { BridgeTimeoutError, PAGE_WRITE_DEADLINE_MS, TEXT_LATE_ANSWER_MS, TEXT_WRITE_DEADLINE_MS, withDeadline, writeTimeoutBackoff } from "./glasses-renderer";
 import type { GlassesConversationState, GlassesRenderBridge } from "./glasses-renderer";
+import { FEED_LIMIT } from "./presentation";
 import type { FeedItem, PresentationSnapshot } from "./presentation";
 import { SHORTCUT_ACTIONS } from "./shortcut-actions";
 
@@ -150,6 +159,11 @@ export interface GlassesHudOptions {
   readonly display?: GlassesDisplay;
   /** Ambient display: idle time after which the woken HUD blanks again. Default AMBIENT_IDLE_MS; at least 1000 ms. */
   readonly ambientIdleMs?: number;
+  /**
+   * v0.16: the wearer tapped a line to say (CopilotSuggestion kind "say") on the glasses. The HUD stops
+   * offering it by itself; the host can mark it said elsewhere (the phone list). Never a request to Helix.
+   */
+  readonly onSaid?: (line: { readonly id?: string; readonly text: string }) => void;
 }
 
 /**
@@ -254,15 +268,33 @@ export const WRITE_GAP_MS = 80;
 /** How long the lighter mode lasts after the last slow write. */
 export const SLOW_HOLD_MS = 30_000;
 const SLOW_CAPTION_MS = 1500, SLOW_PANEL_MS = 600;
+/** v0.15: least time between two BODY writes while the answer on screen is still streaming. */
+export const STREAMING_BODY_MS = 300;
 /** v0.10 image containers (4-bit greyscale PNG via updateImageRawData). */
 export const HUD_IMAGES = Object.freeze({
   mascot: Object.freeze({ containerID: 10, containerName: "hud-mascot", xPosition: 0, yPosition: 0, width: 40, height: 36 }),
   badge: Object.freeze({ containerID: 11, containerName: "hud-badge", xPosition: 536, yPosition: 0, width: 40, height: 36 }),
   splash: Object.freeze({ containerID: 12, containerName: "hud-splash", xPosition: 70, yPosition: 44, width: 288, height: 128 }),
 });
+/**
+ * v0.16: the hidden-display (ambient) page is ONE text container over the whole canvas. Pop-ups are
+ * centred in it with leading spaces and blank lines (the SDK has no alignment). It keeps the BODY
+ * container id, so it is the gesture target on that page; the other five panels do not exist there.
+ */
+export const HUD_AMBIENT_PANEL = Object.freeze({ containerID: 2, containerName: "hud-ambient", xPosition: 8, yPosition: 8, width: 560, height: 272,
+  borderWidth: 0, borderColor: 0, borderRadius: 0, paddingLength: 0, textColor: 4, isEventCapture: 1, lines: 10 });
+export const AMBIENT_LINES = HUD_AMBIENT_PANEL.lines;
+export const AMBIENT_LINE_WIDTH = HUD_AMBIENT_PANEL.width - HEADROOM;
 type ImageKey = keyof typeof HUD_IMAGES;
 type PanelKey = keyof typeof HUD_PANELS;
+/** A text container of one of the three pages: the six HUD panels, or the one container of the ambient page. */
+type ContainerKey = PanelKey | "ambient";
 const PANEL_ORDER: readonly PanelKey[] = ["body", "header", "status", "caption", "mode", "views"];
+/** MENU page: the native list takes the place of the view list. */
+const MENU_ORDER: readonly PanelKey[] = ["body", "header", "status", "caption", "mode"];
+const AMBIENT_ORDER: readonly ContainerKey[] = ["ambient"];
+const ALL_CONTAINERS: readonly ContainerKey[] = [...PANEL_ORDER, "ambient"];
+const containerOf = (key: ContainerKey) => key === "ambient" ? HUD_AMBIENT_PANEL : HUD_PANELS[key];
 /** Container text of a panel in a frame (the HEADER container shows the title). */
 const panelText = (frame: HudFrame, key: PanelKey): string => key === "header" ? frame.title : frame[key];
 const innerWidth = (key: PanelKey) => {
@@ -366,6 +398,61 @@ export function fitLines(text: string, maxLines: number, width: number = HUD_LIN
   return kept;
 }
 
+/**
+ * Leading spaces that centre one line in `width` px. The font is proportional, so the middle of the
+ * line lands within half a space (2.6 px) of the middle of the container, and the padded line never
+ * passes `width`. A blank line stays empty.
+ */
+function centreLine(line: string, width: number): string {
+  const text = line.trim();
+  if (!text) return "";
+  const pad = Math.round((width - hudTextWidth(text)) / 2 / hudGlyphWidth(" "));
+  return pad > 0 ? `${" ".repeat(pad)}${text}` : text;
+}
+
+/**
+ * v0.16: centres a block of text in a container of `lineCount` lines of `width` px. The Even SDK has no
+ * alignment, so every line gets leading spaces (a space is 5.2 px) and the block gets leading blank
+ * lines. A text is wrapped and cut to `lineCount` lines (fitLines); an array is taken as lines that are
+ * already wrapped. Returns the lines from the top of the container; nothing is added after the block.
+ */
+export function centreBlock(content: string | readonly string[], width: number = AMBIENT_LINE_WIDTH, lineCount: number = AMBIENT_LINES): string[] {
+  if (lineCount <= 0) return [];
+  let lines = typeof content === "string" ? fitLines(content, lineCount, width) : content.map(line => ellipsize(line.trim(), width));
+  while (lines.length && !lines[0]!.trim()) lines = lines.slice(1);
+  while (lines.length && !lines[lines.length - 1]!.trim()) lines = lines.slice(0, -1);
+  lines = lines.slice(0, lineCount);
+  if (!lines.length) return [];
+  const top = Math.floor((lineCount - lines.length) / 2);
+  return [...Array.from({ length: top }, () => ""), ...lines.map(line => centreLine(line, width))];
+}
+
+const utf8 = new TextEncoder();
+/** Ceiling for the text of the ambient container. The SDK takes at most 1000 characters at page creation. */
+export const AMBIENT_MAX_BYTES = 960;
+/**
+ * The ambient container text from its lines, never over AMBIENT_MAX_BYTES (UTF-8, so never over that many
+ * characters either): the centring spaces go first, then the end of the text.
+ */
+function ambientContent(lines: readonly string[], footer = "", rows = lines.length): string {
+  const size = (text: string) => utf8.encode(text).length;
+  // The footer (page marker, hint, problem) is the last row of the container: blank rows fill up to it.
+  const join = (content: readonly string[], foot: string) => foot
+    ? [...content, ...Array.from({ length: Math.max(0, rows - content.length) }, () => ""), foot].join("\n") : content.join("\n");
+  let text = join(lines, footer);
+  if (!text.trim()) return " ";
+  if (size(text) <= AMBIENT_MAX_BYTES) return text;
+  const content = lines.map(line => line.trimStart()), foot = footer.trimStart();
+  text = join(content, foot);
+  if (size(text) <= AMBIENT_MAX_BYTES) return text;
+  // Still too long: the end of the content is cut. The footer stays, so the page marker is never lost.
+  const glyphs = graphemes(content.join("\n"));
+  const budget = AMBIENT_MAX_BYTES - size("…") - (foot ? size(foot) + Math.max(1, rows) : 0);
+  let used = 0, cut = 0;
+  while (cut < glyphs.length && used + size(glyphs[cut]!) <= budget) used += size(glyphs[cut++]!);
+  return join(`${glyphs.slice(0, cut).join("").trimEnd()}…`.split("\n"), foot);
+}
+
 /** The last `maxLines` wrapped lines; a cut head is marked with "…". */
 export function tailLines(text: string, maxLines: number, width: number, prefix = ""): string[] {
   const source = text.length > 600 ? text.slice(-600).replace(/^\S*\s/u, "") : text;
@@ -454,6 +541,32 @@ export function rollingCaption(segments: readonly CaptionSegment[], maxLines: nu
 const ANSWER_LAYOUT: PageLayout = Object.freeze({ lineWidth: HUD_LINE_WIDTH.body, lines: BODY_LINES, bytes: 1500, measure: hudGlyphWidth });
 /** "THEY ASKED" answers keep the question on the first body line. */
 const THEY_ASKED_LAYOUT: PageLayout = Object.freeze({ ...ANSWER_LAYOUT, lines: BODY_LINES - 1 });
+/**
+ * v0.16 answer pages on the hidden display: the whole ambient container less its last line (page marker,
+ * hint, problem). 700 bytes of text leave room for the centring spaces under AMBIENT_MAX_BYTES.
+ * "small" is the same pop-up in the BODY box, for a host that cannot swap pages.
+ */
+type LayoutMode = "awake" | "full" | "small";
+/** A full hidden-display page holds about 550 characters (nine lines of 548 px): at 45 ms a character that is about 25 s, not the 10 s of the smaller pages. */
+export const AMBIENT_READ_MS = 25_000;
+/** Text bytes of one cue page on the hidden display; like answer pages, it leaves room for the centring spaces and the last line. */
+const CUE_PAGE_BYTES = 700;
+const AMBIENT_PAGE: PageLayout = Object.freeze({ lineWidth: AMBIENT_LINE_WIDTH, lines: AMBIENT_LINES - 1, bytes: 700, measure: hudGlyphWidth, maxReadingMs: AMBIENT_READ_MS });
+const AMBIENT_SMALL_PAGE: PageLayout = Object.freeze({ lineWidth: HUD_LINE_WIDTH.body, lines: BODY_LINES - 1, bytes: 700, measure: hudGlyphWidth });
+/** One layout object per mode and answer kind, so a page swap can map each answer's layout to the other mode. */
+const ANSWER_LAYOUTS: Readonly<Record<LayoutMode, readonly [plain: PageLayout, asked: PageLayout]>> = Object.freeze({
+  awake: [ANSWER_LAYOUT, THEY_ASKED_LAYOUT],
+  full: [AMBIENT_PAGE, Object.freeze({ ...AMBIENT_PAGE })],
+  small: [AMBIENT_SMALL_PAGE, Object.freeze({ ...AMBIENT_SMALL_PAGE })],
+});
+/** The layout of the same answer kind in `mode`. */
+function layoutIn(layout: PageLayout, mode: LayoutMode): PageLayout {
+  for (const pair of Object.values(ANSWER_LAYOUTS)) {
+    const index = pair.indexOf(layout);
+    if (index >= 0) return ANSWER_LAYOUTS[mode][index]!;
+  }
+  return layout;
+}
 
 /* ------------------------------------------------------------------ */
 /* Snapshot helpers                                                    */
@@ -489,7 +602,7 @@ function rightAlign(text: string, width: number): string {
   return `${" ".repeat(Math.max(0, Math.floor((width - hudTextWidth(line)) / hudGlyphWidth(" "))))}${line}`;
 }
 
-type ItemKind = "concept" | "conflict" | "ask" | "verification" | "fact-check" | "fact" | "suggestion" | "todo";
+type ItemKind = "concept" | "conflict" | "ask" | "verification" | "fact-check" | "fact" | "suggestion" | "todo" | "cue";
 interface HudItem {
   readonly key: string;
   readonly sig: string;
@@ -500,7 +613,22 @@ interface HudItem {
   readonly check?: string;
   /** Verdicts: the dated source line shown at the end of the ambient pop-up ("Src: reuters.com · 2026-11-18 · +2"). */
   readonly source?: string;
+  /** v0.16 pop-up on the hidden display: content only, no title or label. Absent = this item does not pop up. */
+  readonly ambient?: string;
+  /** v0.17 live cue: its rank (correct = 8 … define = 1) and when its words were spoken (it is aged from there). */
+  readonly priority?: number;
+  readonly spokenAt?: number;
+  /** v0.17: an ask of kind "propose" (a reply the wearer could give). Live cues do not supersede it. */
+  readonly proposal?: boolean;
 }
+
+/**
+ * v0.17 type tag of a live cue, for the phone, History and the woken HUD's LIVE view ("FIX · title: body").
+ * The hidden display shows content only (v0.16): a cue pops up as its finding and its explanation, with no tag.
+ */
+export const CUE_TAG: Readonly<Record<CueType, string>> = Object.freeze({
+  correct: "FIX", math: "MATH", counter: "COUNTER", answer: "ANSWER", background: "CONTEXT", caveat: "CAVEAT", support: "EVIDENCE", define: "TERM",
+});
 
 /** "web check", or "news check" when the search was biased to recent reporting (Setup → news search). */
 const checkKind = (result: { recency?: string }, plain: string) => result.recency === "news" ? "news check" : plain;
@@ -517,17 +645,32 @@ export function verdictSourceLine(sources: readonly { url: string; title?: strin
 
 const ASK_LABEL: Readonly<Record<string, string>> = { lookup: "LOOKUP", propose: "PROPOSAL", question: "QUESTION" };
 
+/**
+ * v0.16 verdict on the hidden display, with no kind heading ("web check", "verify") and the verdict said
+ * once: a contradiction is "Correction: …" (what is right), any other verdict is one word and the claim.
+ */
+function verdictPopUp(status: string, claim: string, summary: string): string {
+  if (status === "contradicted") return summary ? `Correction: ${summary}` : `Not true: ${claim}`;
+  const word = status === "supported" ? "True" : status === "uncertain" ? "Unsure" : status === "unavailable" ? "Not checked" : "";
+  return `${word ? `${word}: ` : ""}${claim}${summary ? `\n${summary}` : ""}`;
+}
+
 function collectItems(snapshot: PresentationSnapshot): HudItem[] {
   const items: HudItem[] = [];
   for (const concept of snapshot.concepts) {
+    const term = oneLine(concept.term), explanation = oneLine(concept.explanation);
     items.push({ key: `c:${concept.id}`, sig: `${concept.term}|${concept.explanation}`, kind: "concept",
-      live: titled(oneLine(concept.term), oneLine(concept.explanation)) });
+      live: titled(term, explanation), ambient: term && explanation ? `${term} — ${explanation}` : term || explanation });
   }
   for (const conflict of snapshot.conflicts) {
     const what = oneLine(conflict.explanation || conflict.later);
     items.push({ key: `x:${conflict.id}`, sig: `${conflict.explanation}|${conflict.later}`, kind: "conflict",
       live: `▲ Conflict: ${what}`,
-      check: `▲ CONFLICT\n${what}${conflict.earlier ? `\nWas: ${oneLine(conflict.earlier)}` : ""}${conflict.later && conflict.explanation ? `\nNow: ${oneLine(conflict.later)}` : ""}` });
+      check: `▲ CONFLICT\n${what}${conflict.earlier ? `\nWas: ${oneLine(conflict.earlier)}` : ""}${conflict.later && conflict.explanation ? `\nNow: ${oneLine(conflict.later)}` : ""}`,
+      // Hidden display: sentences, no "Conflict:" / "Was:" / "Now:" labels.
+      ambient: `${what}${conflict.earlier
+        ? `\nWas “${oneLine(conflict.earlier)}”${conflict.later && conflict.explanation ? `, now “${oneLine(conflict.later)}”` : ""}.`
+        : conflict.later && conflict.explanation ? `\nNow “${oneLine(conflict.later)}”.` : ""}` });
   }
   for (const ask of snapshot.asks) {
     // Implicit asks (lookup / propose): "→ LOOKUP · topic: result".
@@ -536,30 +679,42 @@ function collectItems(snapshot: PresentationSnapshot): HudItem[] {
     const live = ask.status === "pending" ? `→ ${label} · ${topic}…`
       : ask.status === "failed" ? `→ ${label} failed · ${topic}`
         : `→ ${label} · ${titled(topic, oneLine(ask.answer ?? ""))}`;
-    items.push({ key: `k:${ask.id}`, sig: `${ask.status}|${ask.answer ?? ""}`, kind: "ask", live });
+    // Lookups pop up when their answer arrived, not while pending or after a failure.
+    const settled = ask.status !== "pending" && ask.status !== "failed";
+    items.push({ key: `k:${ask.id}`, sig: `${ask.status}|${ask.answer ?? ""}`, kind: "ask", live,
+      ...(settled ? { ambient: titled(topic, oneLine(ask.answer ?? "")) } : {}), ...(ask.kind === "propose" ? { proposal: true } : {}) });
   }
   for (const result of snapshot.verifications) {
     const summary = oneLine(result.summary);
     const source = verdictSourceLine(result.sources);
+    const check = `${verdictLine(result)} · ${checkKind(result, "verify")}\n${oneLine(result.target)}${summary ? `\n${summary}` : ""}`;
     items.push({ key: `v:${result.id}`, sig: `${result.status}|${result.summary}`, kind: "verification",
       live: titled(verdictLabel(result.status), `${oneLine(result.target)}${summary ? ` — ${summary}` : ""}`),
-      check: `${verdictLine(result)} · ${checkKind(result, "verify")}\n${oneLine(result.target)}${summary ? `\n${summary}` : ""}`,
-      ...(source ? { source } : {}) });
+      check, ambient: verdictPopUp(result.status, oneLine(result.target), summary), ...(source ? { source } : {}) });
   }
   for (const result of snapshot.factChecks) {
     const summary = oneLine(result.summary);
     const source = verdictSourceLine(result.sources);
+    const check = `${verdictLine(result)} · ${checkKind(result, "web check")}\n${oneLine(result.claim)}${summary ? `\n${summary}` : ""}`;
     items.push({ key: `f:${result.id}`, sig: `${result.status}|${result.summary}`, kind: "fact-check",
       live: titled(verdictLabel(result.status), `${oneLine(result.claim)}${summary ? ` — ${summary}` : ""}`),
-      check: `${verdictLine(result)} · ${checkKind(result, "web check")}\n${oneLine(result.claim)}${summary ? `\n${summary}` : ""}`,
-      ...(source ? { source } : {}) });
+      check, ambient: verdictPopUp(result.status, oneLine(result.claim), summary), ...(source ? { source } : {}) });
+  }
+  for (const cue of snapshot.cues ?? []) {
+    const tag = CUE_TAG[cue.type] ?? "CUE", head = oneLine(cue.title ?? ""), text = oneLine(cue.body ?? "");
+    if (!head && !text) continue;
+    const source = verdictSourceLine(cue.sources ?? []);
+    const priority = Number.isFinite(cue.priority) ? Math.max(0, Math.min(CUE_TOP_PRIORITY, cue.priority)) : cuePriority(cue.type);
+    // Hidden display: the finding, then the explanation. Content only, like every pop-up there.
+    items.push({ key: `q:${cue.id}`, sig: `${cue.type}|${head}|${text}`, kind: "cue", live: `${tag} · ${titled(head, text)}`, ambient: head && text ? `${head}\n${text}` : head || text, priority,
+      ...(Number.isFinite(cue.spokenAt) ? { spokenAt: cue.spokenAt } : {}), ...(source ? { source } : {}) });
   }
   for (const fact of snapshot.summary?.keyFacts ?? []) {
     items.push({ key: `kf:${oneLine(fact).toLowerCase()}`, sig: "", kind: "fact", live: `Fact: ${oneLine(fact)}` });
   }
   // Notes mode: one short confirmation per captured or changed to-do ("TODO + Send quote - Mei, Fri").
   for (const cue of snapshot.notebook?.cues ?? []) {
-    items.push({ key: `t:${cue.id}`, sig: cue.text, kind: "todo", live: oneLine(cue.text) });
+    items.push({ key: `t:${cue.id}`, sig: cue.text, kind: "todo", live: oneLine(cue.text), ambient: oneLine(cue.text) });
   }
   for (const suggestion of snapshot.suggestions) {
     items.push({ key: `s:${suggestion.id}`, sig: "", kind: "suggestion", live: `? ${oneLine(suggestion.question)}` });
@@ -592,17 +747,90 @@ const CAPS = { concepts: 5, claims: 6, checks: 5, summaryPages: 3, suggestions: 
 const HANDLED: HudCommand = Object.freeze({ type: "handled" });
 const HINT_CAPTION = "tap: act · double-tap: menu\nhold: talk · swipe ↑↓: views";
 const VERIFY_PENDING_MS = 45_000;
-/** Ambient cues: at most CUE_QUEUE wait their turn; one that waited longer than CUE_STALE_MS is dropped. */
-const CUE_QUEUE = 3, CUE_STALE_MS = 45_000, CUE_PAGES = 3, CUE_PAGES_DETAILED = 6, CUE_LAST_PAGE_MS = 5000;
+/**
+ * v0.17 pop-up scheduler of the hidden display. ONE queue and one policy for every pop-up that is not an
+ * answer: live cues, verdicts, conflicts, to-do changes, proposals, concepts and lookups (while live cues
+ * are off) and the suggested line or question. Waiting pop-ups are ranked by priority, then by the most
+ * recent words; at most CUE_QUEUE wait (the lowest-ranked is dropped first). A live cue is aged from when
+ * its words were SPOKEN and dropped LIVE_CUE_STALE_MS later; other pop-ups are dropped CUE_STALE_MS after
+ * they arrived. An answer always takes the display first.
+ */
+const CUE_QUEUE = 6, CUE_STALE_MS = 45_000, CUE_PAGES = 3, CUE_PAGES_DETAILED = 6, CUE_LAST_PAGE_MS = 5000;
+export const LIVE_CUE_STALE_MS = 60_000;
+/** Pacing: quiet time between the end of one pop-up and the start of the next, unless the next is urgent (FIX, MATH, a contradicted check). */
+export const CUE_GAP_MS = 4000, CUE_URGENT_PRIORITY = 7;
+/** Pacing: pop-ups that may start within any CUE_WINDOW_MS. */
+export const CUE_PER_MINUTE = 6, CUE_WINDOW_MS = 60_000;
+/** A waiting pop-up of higher priority may replace one that has been on screen at least this long. */
+export const CUE_REPLACE_AFTER_MS = 3000;
+/** The wearer counts as speaking this long after their last live words; no pop-up starts meanwhile. */
+export const SELF_SPEECH_GAP_MS = 2000;
+const CUE_TOP_PRIORITY = 8;
+/**
+ * Rank of a suggested line or question among the pop-ups, on the cue scale: with a proposal (both are
+ * something to say). Corrections, arithmetic, counter-evidence, answers and background go first; a caveat,
+ * supporting evidence or a definition waits behind it.
+ */
+export const SUGGESTION_PRIORITY = 3;
+/** Fixed rank of the pop-ups that are not live cues, on the cue scale (correct = 8 … define = 1). */
+function itemPriority(item: HudItem): number {
+  switch (item.kind) {
+    case "cue": return item.priority ?? 1;
+    case "verification": case "fact-check": return item.sig.startsWith("contradicted|") ? 7 : 5;
+    case "conflict": return 6;
+    case "todo": return 4;
+    case "ask": return 3;
+    default: return 1;
+  }
+}
 /** Ambient: "● listening" / "○ paused" shows this long after the mic state changes. */
 const STATUS_CUE_MS = 4000;
-const CUE_TITLE: Readonly<Partial<Record<ItemKind, string>>> = { concept: "CONCEPT", ask: "LOOKUP", conflict: "CHECK", verification: "CHECK", "fact-check": "FACT CHECK", todo: "TO-DO" };
-/** A cue that pops up on the blank ambient display: body pages, the page shown and when it turns / expires. */
-interface AmbientCue { readonly key: string; readonly title: string; readonly pages: readonly string[]; readonly at: number; page: number; until: number }
+/** v0.16: the active mode shows this long at session start on the hidden display ("Mode: Interviewer"). */
+export const MODE_NOTICE_MS = 4000;
+/**
+ * Ambient suggested question (v0.14): the top one that was not yet said aloud pops up by itself, at most
+ * one every SUGGESTION_CUE_GAP_MS, and stays at least SUGGESTION_CUE_MS so it can be read and said.
+ */
+export const SUGGESTION_CUE_GAP_MS = 20_000;
+export const SUGGESTION_CUE_MS = 10_000;
+/** A transient problem (glasses.notice) shows this long in the status line; the answer stays up. */
+export const NOTICE_MS = 6000;
+/** A cue that pops up on the blank ambient display: its pages (content only), the page shown and when it turns / expires. */
+interface AmbientCue { readonly key: string; readonly pages: readonly string[];
+  /** Age base: when the words were spoken (live cue) or when the item arrived; dropped `staleMs` later while waiting. */
+  readonly at: number; readonly staleMs: number;
+  readonly priority: number;
+  /** A live cue (SDK cue); it also waits while the HUD is woken. */
+  readonly live: boolean;
+  page: number; until: number;
+  /** When this pop-up went on screen, and whether it was counted against the per-minute cap. */
+  shownAt: number; counted: boolean;
+  /** Minimum time on the last page (default CUE_LAST_PAGE_MS). */ readonly minMs?: number;
+  /** A line to say (suggestion kind "say"): a tap marks it said. */ readonly say?: boolean }
+/** Waiting order: higher priority first, then the most recently spoken. */
+const cueRank = (a: AmbientCue, b: AmbientCue) => b.priority - a.priority || b.at - a.at;
+/** What is popping up on the hidden display: wrapped lines, whether they are centred, and what the last line adds. */
+interface AmbientPop { readonly lines: readonly string[]; readonly centred: boolean; readonly position?: string; readonly hint?: string }
+/** Candidate mode: the wearer is the candidate, so an answer to the interviewer's question is a reply to say. */
+const candidateMode = (mode: string | undefined) => modeProfile(mode).id === "interviewee";
+/** Candidate mode suggestion kinds (SDK: optional `kind`, absent = a question for the wearer to ask). */
+type KindedSuggestion = CopilotSuggestion & { readonly kind?: string };
+const theyMayAsk = (suggestion: KindedSuggestion) => suggestion.kind === "they-ask";
+/** v0.16: a line to read aloud. A tap marks it said; it is never sent to Helix as a question. */
+const sayLine = (suggestion: KindedSuggestion) => suggestion.kind === "say";
+const questionKey = (text: string) => oneLine(text).toLowerCase();
+/** "4m ago" / "1h05m ago" for a finished answer recalled later; "" under a minute. */
+function ageText(ms: number): string {
+  const minutes = Math.floor(ms / 60_000);
+  if (minutes < 1) return "";
+  return minutes < 60 ? `${minutes}m ago` : `${Math.floor(minutes / 60)}h${pad2(minutes % 60)}m ago`;
+}
 const PARTIAL_ID = "transcript-partial";
 
 interface BodyView { readonly text: string; readonly label: string; readonly position?: string; readonly status?: string; readonly selection?: number }
 type AnswerKind = "answer" | "they" | "self";
+/** What the HUD knew about an answer when it first arrived (it may be shown later, after the one before it). */
+interface AnswerInfo { readonly kind: AnswerKind; readonly question?: string; readonly reply: boolean }
 
 /* ------------------------------------------------------------------ */
 /* HUD                                                                 */
@@ -610,7 +838,7 @@ type AnswerKind = "answer" | "they" | "self";
 
 export class GlassesHud implements GlassesSurface {
   private readonly debounce: number;
-  private readonly intervals: Record<PanelKey, number>;
+  private readonly intervals: Record<ContainerKey, number>;
   private readonly now: () => number;
   private glasses: GlassesConversationState = { status: "starting" };
   private snapshot?: PresentationSnapshot;
@@ -618,7 +846,15 @@ export class GlassesHud implements GlassesSurface {
   private readonly cursor: Record<HudView, number> = { live: 0, answer: 0, qa: 0, concepts: 0, claims: 0, summary: 0, checks: 0 };
   private returnView?: HudView;
   private lastAnswerKey?: string;
-  private answerKind: AnswerKind = "answer";
+  private readonly answerInfo = new Map<string, AnswerInfo>();
+  /** First time each finished answer was seen (age of a recalled answer). */
+  private readonly answerSeenAt = new Map<string, number>();
+  private notice?: { id: number; text: string; at: number };
+  /** Suggested questions (normalized text) that already popped up or were on screen in the QA view. */
+  private readonly suggestionsCued = new Set<string>();
+  private suggestionCueAt = -SUGGESTION_CUE_GAP_MS;
+  /** When a suggestion held back by the gap may pop up (0 = none waiting). */
+  private suggestionDue = 0;
   private readonly seen = new Map<string, { sig: string; seq: number }>();
   private seq = 0;
   private fresh = 0;
@@ -653,11 +889,31 @@ export class GlassesHud implements GlassesSurface {
    * not-connected page and a connect/disconnect swaps pages with rebuildPageContainer.
    */
   private pageSplash = false;
-  private readonly sent = new Map<PanelKey, string>();
-  private readonly sentAt = new Map<PanelKey, number>();
-  private readonly dirtySince = new Map<PanelKey, number>();
+  /** Text last accepted by each container of the page on the glasses (only containers of that page are in it). */
+  private readonly sent = new Map<ContainerKey, string>();
+  private readonly sentAt = new Map<ContainerKey, number>();
+  private readonly dirtySince = new Map<ContainerKey, number>();
   /** After a rejected write the link is likely congested: pause all writes. */
   private blockedUntil = 0;
+  // v0.15: a write the glasses never answer is given up after a deadline (see withDeadline), so the
+  // single write queue cannot halt. Consecutive unanswered writes, the back-off after them, and a full
+  // re-push owed once the link answers again (what the glasses show after an unanswered write is unknown).
+  private timeouts = 0;
+  private timeoutUntil = 0;
+  private timeoutTimer?: ReturnType<typeof setTimeout>;
+  private repushOwed = false;
+  // A text write that passed its deadline may still be answered (a link that is steadily slower than the
+  // deadline). Until TEXT_LATE_ANSWER_MS after its start the same text is not sent again, and a late
+  // "accepted" counts as sent. `writeSeq` orders the writes; `sentSeq` is the newest one each container shows.
+  private readonly awaited = new Map<ContainerKey, { content: string; seq: number; until: number }>();
+  private readonly sentSeq = new Map<ContainerKey, number>();
+  private writeSeq = 0;
+  /** Unanswered writes whose outcome is still unknown; at 0 no re-push is owed. */
+  private unknownWrites = 0;
+  /** True while render() runs ingest(): the pager callback leaves the refresh to render(). */
+  private ingesting = false;
+  /** What ingest() last handed to the pager; an unchanged answer is not handed over again. */
+  private pagerInput?: { id?: string; questionId?: string; text?: string; streaming?: boolean; partial?: boolean; layout?: PageLayout; revision?: number; none: boolean };
   private initialized = false;
   private disposed = false;
   private generation = 0;
@@ -689,10 +945,34 @@ export class GlassesHud implements GlassesSurface {
   private readonly idleMs: number;
   /** The woken HUD stays until this time (0 = not woken). State follows the clock: timers only call refresh(). */
   private awakeUntil = 0;
-  /** Whether the HUD page on the glasses is the blank ambient page (no frame, no images). */
+  /** Whether the HUD page on the glasses is the blank ambient page (one text container, no frame, no images). */
   private pageAmbient = false;
+  /** Whether `frameValue` was composed for the hidden display. */
+  private frameAmbient = false;
+  /** Geometry the pager's answers are paged for; follows the display (see syncLayout). */
+  private layoutMode: LayoutMode = "awake";
+  /** Session start: the active mode shows for MODE_NOTICE_MS. */
+  private modeNoticeAt?: number;
+  /** The session went to "connecting" straight from running (a transport reconnect): no mode notice when it is back. */
+  private reconnecting = false;
+  /**
+   * The hidden-display page is wanted but the glasses rejected it, or writes are backing off. Until it is
+   * accepted, pop-ups are drawn in the BODY box of the page that is still up (the "small" layout), so the
+   * wearer is never left with a blank display. Set and cleared in holdAmbient().
+   */
+  private ambientHeld = false;
+  /** True only while rebuild() composes the ambient page itself, which is always the full canvas. */
+  private buildingAmbient = false;
+  /** Lines to say (normalized text) the wearer tapped: said, no longer offered on the glasses. */
+  private readonly saidLines = new Set<string>();
   private cue?: AmbientCue;
   private cueQueue: AmbientCue[] = [];
+  /** When the last pop-up left the screen, and when the recent ones started (pacing). */
+  private cueEndedAt = -Infinity;
+  private popTimes: number[] = [];
+  /** Last live words of the wearer: text of their partial transcript and when it last changed (or their sentence ended). */
+  private selfPartial = "";
+  private selfSpokeAt = -Infinity;
   private statusCueAt?: number;
   private ambientTimer?: ReturnType<typeof setTimeout>;
   /** Pages one ambient cue may use; follows Setup → Answer length. */
@@ -705,7 +985,7 @@ export class GlassesHud implements GlassesSurface {
     const debounce = this.debounce = Math.max(120, options.debounceMs ?? 120);
     this.imagesDisabled = options.images === false;
     this.writeGap = Math.max(0, options.writeGapMs ?? WRITE_GAP_MS);
-    this.intervals = { header: debounce, status: debounce, body: debounce, mode: debounce, views: debounce, caption: Math.max(debounce, options.captionIntervalMs ?? 1000) };
+    this.intervals = { header: debounce, status: debounce, body: debounce, mode: debounce, views: debounce, ambient: debounce, caption: Math.max(debounce, options.captionIntervalMs ?? 1000) };
     this.now = options.now ?? (() => Date.now());
     this.displayMode = options.display ?? DEFAULT_GLASSES_DISPLAY;
     this.idleMs = Math.max(1000, options.ambientIdleMs ?? AMBIENT_IDLE_MS);
@@ -785,8 +1065,7 @@ export class GlassesHud implements GlassesSurface {
     this.page = "hud";
     this.pageSplash = splash;
     this.pageAmbient = ambient;
-    const at = this.now();
-    for (const key of PANEL_ORDER) { this.sent.set(key, panelText(frame, key)); this.sentAt.set(key, at); }
+    this.markPageSent(frame);
     this.imagesSent.clear(); // a new page has empty image containers
     this.startTicker();
     this.refresh();
@@ -798,7 +1077,8 @@ export class GlassesHud implements GlassesSurface {
     try {
       this.glasses = glasses;
       if (snapshot) this.snapshot = snapshot;
-      this.ingest();
+      this.ingesting = true;
+      try { this.ingest(); } finally { this.ingesting = false; }
       this.refresh();
     } catch (error) { this.reportRenderError(error); }
   }
@@ -925,6 +1205,8 @@ export class GlassesHud implements GlassesSurface {
     this.ticker = undefined;
     if (this.ambientTimer) clearTimeout(this.ambientTimer);
     this.ambientTimer = undefined;
+    if (this.timeoutTimer) clearTimeout(this.timeoutTimer);
+    this.timeoutTimer = undefined;
     this.awakeUntil = 0; this.cue = undefined; this.cueQueue = [];
     this.pager.dispose();
   }
@@ -932,23 +1214,35 @@ export class GlassesHud implements GlassesSurface {
   /* ---------------- state ---------------- */
 
   private createPager(): AnswerPager {
+    this.pagerInput = undefined;
     return new AnswerPager(() => {
-      if (this.disposed) return;
-      try { this.autoReturn(); this.refresh(); } catch (error) { this.reportRenderError(error); }
-    }, ANSWER_LAYOUT);
+      if (this.disposed || this.ingesting) return; // during render(): ingest() follows the answer, render() refreshes
+      try { this.followAnswer(); this.refresh(); } catch (error) { this.reportRenderError(error); }
+    }, ANSWER_LAYOUT, () => this.now());
   }
 
   private ingest(): void {
     const glasses = this.glasses;
     const status = glasses.status;
     const now = this.now();
+    this.syncLayout();
     if (status !== this.previousStatus) {
-      if ((status === "connecting" || status === "authorizing") && !["connecting", "authorizing"].includes(this.previousStatus)) this.resetSession();
+      const linking = status === "connecting" || status === "authorizing";
+      if (linking && !["connecting", "authorizing"].includes(this.previousStatus)) {
+        // Connecting straight from a running session is the link coming back, not a new session.
+        this.reconnecting = ACTIVE.includes(this.previousStatus);
+        this.resetSession();
+      } else if (!linking && !ACTIVE.includes(status)) this.reconnecting = false;
+      const started = ACTIVE.includes(status) && !ACTIVE.includes(this.previousStatus);
       this.previousStatus = status;
       if (ACTIVE.includes(status)) this.statusCueAt = now;
+      // A mode left on from an earlier session is easy to miss: name it when the session starts (once; not on a reconnect).
+      if (started && !this.reconnecting) this.modeNoticeAt = now;
+      if (started) this.reconnecting = false;
     }
     if (ACTIVE.includes(status) && this.sessionStart === undefined) this.sessionStart = now;
     if (glasses.interaction !== this.interaction?.text) this.interaction = glasses.interaction ? { text: glasses.interaction, at: now } : undefined;
+    if (glasses.notice?.id !== this.notice?.id) this.notice = glasses.notice ? { ...glasses.notice, at: now } : undefined;
 
     const snapshot = this.snapshot;
     if (snapshot) {
@@ -964,12 +1258,19 @@ export class GlassesHud implements GlassesSurface {
       }
       for (const key of [...this.seen.keys()]) if (!keys.has(key)) this.seen.delete(key);
       this.countUnseen(snapshot);
+      let selfPartial = "";
       for (const item of snapshot.feed) {
         if (item.kind !== "transcript" || !item.body.trim()) continue;
-        if (item.id === PARTIAL_ID) this.partialSeenAt = now;
-        else if (!this.finalsSeen.has(item.id)) this.finalsSeen.set(item.id, now);
+        const self = speakerTag(item) === "You: ";
+        if (item.id === PARTIAL_ID) { this.partialSeenAt = now; if (self) selfPartial = item.body; }
+        else if (!this.finalsSeen.has(item.id)) { this.finalsSeen.set(item.id, now); if (self) this.selfSpokeAt = now; }
       }
-      while (this.finalsSeen.size > 200) this.finalsSeen.delete(this.finalsSeen.keys().next().value!);
+      // The wearer is mid-sentence while their live partial keeps changing (see selfSpeaking).
+      if (selfPartial && selfPartial !== this.selfPartial) this.selfSpokeAt = now;
+      this.selfPartial = selfPartial;
+      while (this.finalsSeen.size > FEED_LIMIT) this.finalsSeen.delete(this.finalsSeen.keys().next().value!);
+      for (const item of snapshot.feed) if (item.kind === "answer" && !item.streaming && !this.answerSeenAt.has(item.id)) this.answerSeenAt.set(item.id, now);
+      while (this.answerSeenAt.size > FEED_LIMIT) this.answerSeenAt.delete(this.answerSeenAt.keys().next().value!);
       this.settleRequests(snapshot.verifications);
     }
 
@@ -981,21 +1282,44 @@ export class GlassesHud implements GlassesSurface {
     // v0.10 Interviewer mode: the wearer's own questions get an answer key, shown like THEY ASKED.
     const answer = answerVisible(glasses) && (kind !== "self" || this.answerKeys()) ? glasses.answer : undefined;
     if (answer) {
+      // Kind and question are fixed when the answer first arrives: with answers back to back it may
+      // be shown only after the one before it, when `glasses.question` already belongs to a later one.
       const key = `${answer.id ?? answer.questionId ?? "anonymous"}:${glasses.answerResetRevision ?? 0}`;
-      if (!this.lastAnswerKey?.startsWith(`answer:${key}`)) this.answerKind = kind;
-    }
-    this.pager.setLayout(this.answerKind === "answer" ? ANSWER_LAYOUT : THEY_ASKED_LAYOUT);
-    this.pager.update(answer, glasses.answerResetRevision);
-    const revision = glasses.answerResetRevision ?? 0;
-    const key = this.pager.text ? `answer:${answer?.id ?? answer?.questionId ?? "anonymous"}:${revision}`
-      : glasses.manualPending ? `pending:${revision}` : undefined;
+      let info = this.answerInfo.get(key);
+      if (!info) {
+        info = { kind, reply: kind === "they" && candidateMode(glasses.mode), ...(glasses.question?.text ? { question: glasses.question.text } : {}) };
+        this.answerInfo.set(key, info);
+        while (this.answerInfo.size > 12) this.answerInfo.delete(this.answerInfo.keys().next().value!);
+      }
+      this.updatePager({ ...answer, layout: ANSWER_LAYOUTS[this.layoutMode][info.kind === "answer" ? 0 : 1] }, glasses.answerResetRevision);
+    } else this.updatePager(undefined, glasses.answerResetRevision);
+    this.followAnswer();
+  }
+
+  /**
+   * pager.update, skipped when nothing about the answer changed since the last call (most events are
+   * transcript partials). An answer the pager ended by itself (stalled stream) is still handed over.
+   */
+  private updatePager(answer: Parameters<AnswerPager["update"]>[0], revision?: number): void {
+    const last = this.pagerInput;
+    const same = !!last && last.none === !answer && last.revision === revision && last.id === answer?.id && last.questionId === answer?.questionId
+      && last.text === answer?.text && last.streaming === answer?.streaming && last.partial === answer?.partial && last.layout === answer?.layout;
+    if (same && !(answer?.streaming && !this.pager.isStreaming)) return;
+    this.pagerInput = { none: !answer, revision, id: answer?.id, questionId: answer?.questionId, text: answer?.text, streaming: answer?.streaming, partial: answer?.partial, layout: answer?.layout };
+    this.pager.update(answer, revision);
+  }
+
+  /** The ANSWER view follows whichever answer the pager shows now (a new one, or the next waiting one). */
+  private followAnswer(): void {
+    const glasses = this.glasses;
+    const key = this.pager.key ? `answer:${this.pager.key}` : glasses.manualPending ? `pending:${glasses.answerResetRevision ?? 0}` : undefined;
     if (key && key !== this.lastAnswerKey) {
       this.lastAnswerKey = key;
-      if (glasses.manualPending && !this.pager.text) this.answerKind = "answer";
       if (this.viewName !== "answer") { this.returnView = this.viewName; this.viewName = "answer"; }
     }
     this.autoReturn();
   }
+  private shownAnswer(): AnswerInfo { return this.answerInfo.get(this.pager.key ?? "") ?? { kind: "answer", reply: false }; }
 
   /** v0.11: new answers / prompts / concepts / checks since their view was last on screen. */
   private countUnseen(snapshot: PresentationSnapshot): void {
@@ -1008,7 +1332,7 @@ export class GlassesHud implements GlassesSurface {
       }
     };
     add("answer", snapshot.feed.filter(item => item.kind === "answer" && !item.streaming).map(item => item.id));
-    add("qa", snapshot.suggestions.map(item => item.id));
+    add("qa", snapshot.suggestions.filter(item => !item.askedAt).map(item => item.id));
     add("concepts", snapshot.concepts.map(item => item.id));
     add("checks", [...snapshot.conflicts, ...snapshot.verifications, ...snapshot.factChecks, ...snapshot.claims].map(item => item.id));
     const notebook = snapshot.notebook ? `#${snapshot.notebook.todos.map(item => `${item.id}:${item.done}:${item.text}:${item.owner ?? ""}:${item.due ?? ""}`).join("|")}#${snapshot.notebook.notes.length}` : "";
@@ -1045,8 +1369,12 @@ export class GlassesHud implements GlassesSurface {
     this.items = [];
     this.requested.clear();
     this.counted.clear(); this.summarySig = "";
+    this.answerInfo.clear(); this.answerSeenAt.clear(); this.notice = undefined;
+    this.suggestionsCued.clear(); this.suggestionCueAt = -SUGGESTION_CUE_GAP_MS; this.suggestionDue = 0;
+    this.saidLines.clear(); this.modeNoticeAt = undefined;
     for (const key of RAIL_ROWS) this.unseen[key] = 0;
     this.awakeUntil = 0; this.cue = undefined; this.cueQueue = [];
+    this.cueEndedAt = -Infinity; this.popTimes = []; this.selfPartial = ""; this.selfSpokeAt = -Infinity;
     if (this.menu) this.closeMenu();
   }
 
@@ -1059,6 +1387,45 @@ export class GlassesHud implements GlassesSurface {
   /** True while the ambient display replaces the HUD: a session is running, the HUD is not woken, no menu. */
   private ambientActive(): boolean {
     return this.ambientSession() && !this.menu && this.now() >= this.awakeUntil;
+  }
+
+  /** The hidden display has its own full-canvas page; a host that cannot swap pages shows the pop-up in the BODY box. */
+  private get fullCanvas(): boolean {
+    return typeof this.bridge.rebuildPageContainer === "function" && (!this.ambientHeld || this.buildingAmbient);
+  }
+  /**
+   * Follows whether the swap to the hidden-display page is held back. It is, once the page is wanted, is
+   * not on the glasses and cannot go out now (the glasses rejected it, or writes are backing off). It stays
+   * so until the page is accepted or no longer wanted: the pop-up layout then changes once each way, not at
+   * every retry (a layout change starts the reading time of the page on screen again).
+   */
+  private holdAmbient(): void {
+    const wanted = this.initialized && typeof this.bridge.rebuildPageContainer === "function" && this.ambientActive()
+      && !(this.page === "hud" && this.pageAmbient);
+    if (!wanted) this.ambientHeld = false;
+    else if (!this.ambientHeld) {
+      const now = this.now();
+      if (now < this.blockedUntil || now < this.timeoutUntil) this.ambientHeld = true;
+    }
+  }
+  /** Line width and line count of the container a pop-up on the hidden display is drawn in. */
+  private ambientBox(): { readonly width: number; readonly lines: number } {
+    return this.fullCanvas ? { width: AMBIENT_LINE_WIDTH, lines: AMBIENT_LINES } : { width: HUD_LINE_WIDTH.body, lines: BODY_LINES };
+  }
+  /**
+   * Answers are paged for the display they are read on. When it changes (hide, wake, session start) the
+   * answer on screen and the waiting ones are paged again for the new geometry; the page with the text
+   * being read stays on screen. Runs before every compose; a no-op unless the display changed.
+   */
+  private syncLayout(): void {
+    this.holdAmbient();
+    const mode: LayoutMode = !this.ambientActive() ? "awake" : this.fullCanvas ? "full" : "small";
+    if (mode === this.layoutMode) return;
+    this.layoutMode = mode;
+    if (this.pagerInput?.layout) this.pagerInput = { ...this.pagerInput, layout: layoutIn(this.pagerInput.layout, mode) };
+    const ingesting = this.ingesting;
+    this.ingesting = true; // the pager reports the new pages; the caller composes right after
+    try { this.pager.relayout(layout => layoutIn(layout, mode)); } finally { this.ingesting = ingesting; }
   }
 
   /** Setup → Answer length. Applies to cues that arrive from now on (answers always page in full). */
@@ -1075,10 +1442,10 @@ export class GlassesHud implements GlassesSurface {
     try { this.refresh(); } catch (error) { this.reportRenderError(error); }
   }
 
-  /** The menu gesture on the blank display: show the full HUD until idle. */
+  /** The menu gesture on the blank display: show the full HUD until idle. Live cues keep waiting (LIVE lists them). */
   private wake(): void {
     this.awakeUntil = this.now() + this.idleMs;
-    this.cue = undefined; this.cueQueue = [];
+    this.cue = undefined; this.cueQueue = this.cueQueue.filter(cue => cue.live);
   }
   /** A gesture on the woken HUD restarts the idle time. */
   private touch(): void {
@@ -1092,33 +1459,120 @@ export class GlassesHud implements GlassesSurface {
     return HANDLED;
   }
 
-  /** A new or changed LIVE item becomes a cue that pops up on the blank display. */
+  /** A new or changed LIVE item becomes a cue that pops up on the blank display: its content, with no title. */
   private offerCue(item: HudItem, now: number): void {
-    if (!this.ambientSession() || this.awakeUntil > now) return;
-    const title = CUE_TITLE[item.kind];
-    // Lookups pop up when their answer arrived, not while pending or after a failure.
-    if (!title || (item.kind === "ask" && /^(pending|failed)\|/u.test(item.sig))) return;
+    if (!this.ambientSession()) return;
+    const live = item.kind === "cue";
+    // While the HUD is woken its views show what arrives; only live cues still wait for the hidden display.
+    if (this.awakeUntil > now && !live) return;
+    if (!item.ambient) return;
+    // v0.17: live cues supersede concept and lookup pop-ups (both stay in their views and on the phone).
+    // A proposal is not superseded: a cue never drafts a reply, so it is the one response to that question.
+    if (this.snapshot?.cuesEnabled && (item.kind === "concept" || (item.kind === "ask" && !item.proposal))) return;
+    const at = live ? item.spokenAt ?? now : now, staleMs = live ? LIVE_CUE_STALE_MS : CUE_STALE_MS;
+    if (now - at >= staleMs) return; // the words are too old to comment on
+    const box = this.ambientBox(), room = box.lines - 1; // the last line is kept for the page marker
     // Verdict pop-ups end with the dated source line (news search), so the wearer sees how fresh the evidence is.
-    const lines = wrapText(clean(`${item.check ?? item.live}${item.source ? `\n${item.source}` : ""}`), HUD_LINE_WIDTH.body);
+    const lines = wrapText(clean(`${item.ambient}${item.source ? `\n${item.source}` : ""}`), box.width);
     const pages: string[] = [];
     // Setup → Answer length "Detailed" writes longer lookups and verdicts: allow them more pages before the "…".
     const CUE_PAGES = this.cuePages;
-    for (let index = 0; index < lines.length && pages.length < CUE_PAGES; index += BODY_LINES) {
-      const page = lines.slice(index, index + BODY_LINES);
+    let index = 0;
+    while (index < lines.length && pages.length < CUE_PAGES) {
+      // A page closes at `room` lines or at its byte budget, whichever comes first (scripts with multi-byte
+      // clusters fill the bytes before the lines); the rest carries over to the next page.
+      const page: string[] = [];
+      let bytes = 0;
+      while (index < lines.length && page.length < room) {
+        const size = utf8.encode(lines[index]!).length + 1;
+        if (page.length && bytes + size > CUE_PAGE_BYTES) break;
+        page.push(lines[index++]!);
+        bytes += size;
+      }
       // The last allowed page ends with "…" when text is left over (all of it is in the woken HUD and on the phone).
-      const rest = lines[index + BODY_LINES];
-      if (pages.length + 1 === CUE_PAGES && rest !== undefined) page[page.length - 1] = ellipsize(`${page[page.length - 1]!} ${rest}`, HUD_LINE_WIDTH.body);
-      pages.push(page.join("\n"));
+      const rest = lines[index];
+      if (pages.length + 1 === CUE_PAGES && rest !== undefined) page[page.length - 1] = ellipsize(`${page[page.length - 1]!} ${rest}`, box.width);
+      if (page.some(line => line.trim())) pages.push(page.join("\n"));
     }
     if (!pages.length) return;
-    if (this.cue?.key === item.key) this.cue = undefined; // the item changed while on screen: show the new text
-    this.cueQueue = [...this.cueQueue.filter(cue => cue.key !== item.key), { key: item.key, title, pages, at: now, page: 0, until: 0 }].slice(-CUE_QUEUE);
+    const shown = this.cue?.key === item.key ? this.cue : undefined;
+    if (shown) this.cue = undefined; // the item changed while on screen: show the new text
+    const next: AmbientCue = { key: item.key, pages, at, staleMs, priority: itemPriority(item), live, page: 0, until: 0, shownAt: 0, counted: !!shown?.counted };
+    this.cueQueue = [...this.cueQueue.filter(cue => cue.key !== item.key), next].sort(cueRank).slice(0, CUE_QUEUE);
+  }
+
+  /**
+   * True while the wearer is talking: holding to talk, or their live partial transcript changed (or their
+   * sentence ended) less than SELF_SPEECH_GAP_MS ago. A pop-up never starts over the wearer's own sentence.
+   * Needs speaker tags: with untagged audio nothing is held.
+   */
+  private selfSpeaking(now: number): boolean {
+    if (this.interaction && /HOLDING/u.test(this.interaction.text)) return true;
+    return now - this.selfSpokeAt < SELF_SPEECH_GAP_MS;
+  }
+
+  /** Pop-ups started within the last CUE_WINDOW_MS (oldest first). */
+  private recentPops(now: number): number[] {
+    return this.popTimes = this.popTimes.filter(time => now - time < CUE_WINDOW_MS);
+  }
+
+  /** Why the best waiting pop-up cannot start now: the time it may (Infinity = on the next event), or 0 = it may. */
+  private cueHoldUntil(next: AmbientCue, now: number): number {
+    if (this.selfSpeaking(now)) return this.selfSpokeAt + SELF_SPEECH_GAP_MS > now ? this.selfSpokeAt + SELF_SPEECH_GAP_MS : Infinity;
+    const pops = this.recentPops(now);
+    if (!next.counted && pops.length >= CUE_PER_MINUTE) return pops[0]! + CUE_WINDOW_MS;
+    const shown = this.cue;
+    if (shown) {
+      // Only something more important takes the display, and only once the wearer had time to read a line.
+      if (next.priority <= shown.priority) return Infinity;
+      // A suggested line stays the time it needs to be read and said (v0.14), unless what waits is urgent.
+      const after = shown.key.startsWith("s:") && next.priority < CUE_URGENT_PRIORITY ? Math.max(CUE_REPLACE_AFTER_MS, shown.minMs ?? 0) : CUE_REPLACE_AFTER_MS;
+      return now - shown.shownAt >= after ? 0 : shown.shownAt + after;
+    }
+    if (next.priority < CUE_URGENT_PRIORITY && now - this.cueEndedAt < CUE_GAP_MS) return this.cueEndedAt + CUE_GAP_MS;
+    return 0;
+  }
+
+  /** The pop-up on screen is done (read, closed or replaced): the quiet gap starts. */
+  private endCue(now: number): void {
+    this.cue = undefined;
+    this.cueEndedAt = now;
   }
 
   /** Reading time of the cue's current page; the last page stays at least CUE_LAST_PAGE_MS. */
   private cueReadMs(cue: AmbientCue): number {
-    const ms = pageReadingMs(graphemes(cue.pages[cue.page] ?? "").length);
-    return cue.page + 1 < cue.pages.length ? ms : Math.max(CUE_LAST_PAGE_MS, ms);
+    // A cue page can fill the whole hidden display, so it gets that page's ceiling (a BODY-box page never reaches it).
+    const ms = pageReadingMs(graphemes(cue.pages[cue.page] ?? "").length, AMBIENT_READ_MS);
+    return cue.page + 1 < cue.pages.length ? ms : Math.max(cue.minMs ?? CUE_LAST_PAGE_MS, ms);
+  }
+
+  /**
+   * The top suggestion that was not said aloud yet pops up once, as one page that reads in a glance:
+   * the bare sentence, with no heading and no reason (v0.16). It waits in the cue queue like any cue
+   * (never over an answer, dropped when stale) and leaves when the line is said.
+   */
+  private offerSuggestion(now: number): void {
+    const open = (this.snapshot?.suggestions ?? []).filter(item => !item.askedAt && oneLine(item.question) && !this.saidLines.has(questionKey(item.question))) as KindedSuggestion[];
+    const live = new Set(open.map(item => `s:${questionKey(item.question)}`));
+    const gone = (cue: AmbientCue) => cue.key.startsWith("s:") && !live.has(cue.key);
+    if (this.cue && gone(this.cue)) this.endCue(now);
+    this.cueQueue = this.cueQueue.filter(cue => !gone(cue));
+    this.suggestionDue = 0;
+    const top = open[0];
+    if (!top) return;
+    const text = questionKey(top.question), key = `s:${text}`;
+    if (this.suggestionsCued.has(text) || this.cue?.key === key || this.cueQueue.some(cue => cue.key === key)) return;
+    const due = this.suggestionCueAt + SUGGESTION_CUE_GAP_MS;
+    if (now < due) { this.suggestionDue = due; return; }
+    const box = this.ambientBox();
+    // Candidate mode: a question the other side may ask is not a line to say. With no title on the hidden
+    // display, the sentence itself says so ("They may ask: …"), like "Correction: …".
+    const lines = fitLines(clean(`${theyMayAsk(top) ? "They may ask: " : ""}${oneLine(top.question)}`), box.lines - 1, box.width);
+    this.suggestionCueAt = now;
+    // One suggestion at a time: a newer top one replaces an older one still waiting.
+    const next: AmbientCue = { key, pages: [lines.join("\n")], at: now, staleMs: CUE_STALE_MS, priority: SUGGESTION_PRIORITY, live: false, page: 0, until: 0, shownAt: 0, counted: false,
+      minMs: SUGGESTION_CUE_MS, ...(sayLine(top) ? { say: true } : {}) };
+    this.cueQueue = [...this.cueQueue.filter(cue => !cue.key.startsWith("s:")), next].sort(cueRank).slice(0, CUE_QUEUE);
   }
 
   /**
@@ -1132,22 +1586,37 @@ export class GlassesHud implements GlassesSurface {
     // "sleep" (close) the Connect/Mode menu opened since.
     if (!ACTIVE.includes(this.glasses.status)) { this.awakeUntil = 0; this.cue = undefined; this.cueQueue = []; return; }
     if (this.awakeUntil && now >= this.awakeUntil) this.sleep();
-    if (this.awakeUntil) { this.cue = undefined; this.cueQueue = []; return; }
+    // While the HUD is woken only live cues keep waiting (and keep ageing from when their words were spoken).
+    if (this.awakeUntil) { this.cue = undefined; this.cueQueue = this.cueQueue.filter(item => item.live && now - item.at < item.staleMs); return; }
+    this.offerSuggestion(now);
     if (this.answerBusy()) {
-      // An answer has the display: the cue waits and starts over afterwards.
-      if (this.cue) { this.cueQueue = [{ ...this.cue, page: 0 }, ...this.cueQueue].slice(0, CUE_QUEUE); this.cue = undefined; }
+      // An answer has the display: the cue waits and starts over afterwards (unless it got too old meanwhile).
+      if (this.cue) { this.cueQueue = [{ ...this.cue, page: 0 }, ...this.cueQueue].sort(cueRank).slice(0, CUE_QUEUE); this.cue = undefined; }
       return;
     }
     const cue = this.cue;
     if (cue && now >= cue.until) {
       if (cue.page + 1 < cue.pages.length) { cue.page += 1; cue.until = now + this.cueReadMs(cue); }
-      else this.cue = undefined;
+      else this.endCue(now);
     }
-    this.cueQueue = this.cueQueue.filter(item => now - item.at < CUE_STALE_MS);
-    if (!this.cue && this.cueQueue.length) {
-      const next = this.cueQueue.shift()!;
-      next.page = 0; next.until = now + this.cueReadMs(next);
-      this.cue = next;
+    this.cueQueue = this.cueQueue.filter(item => now - item.at < item.staleMs);
+    const next = this.cueQueue[0];
+    if (!next || this.cueHoldUntil(next, now) !== 0) return;
+    this.cueQueue.shift();
+    const replaced = this.cue;
+    if (replaced) {
+      this.endCue(now); // a more important pop-up takes the display
+      // A suggested line that gave way comes back afterwards: it was not read to its end.
+      if (replaced.key.startsWith("s:")) this.cueQueue = [...this.cueQueue, { ...replaced, page: 0 }].sort(cueRank).slice(0, CUE_QUEUE);
+    }
+    next.page = 0; next.until = now + this.cueReadMs(next); next.shownAt = now;
+    if (!next.counted) { next.counted = true; this.popTimes.push(now); }
+    this.cue = next;
+    if (next.key.startsWith("s:")) {
+      // Shown: it never pops up again by itself, and the gap to the next suggestion counts from now.
+      this.suggestionsCued.add(next.key.slice(2));
+      if (this.suggestionsCued.size > 200) this.suggestionsCued.delete(this.suggestionsCued.values().next().value!);
+      this.suggestionCueAt = now;
     }
   }
 
@@ -1155,11 +1624,17 @@ export class GlassesHud implements GlassesSurface {
   private scheduleAmbient(): void {
     if (this.ambientTimer) clearTimeout(this.ambientTimer);
     this.ambientTimer = undefined;
-    if (this.displayMode !== "ambient" || this.disposed) return;
+    if (this.disposed) return;
     const now = this.now();
-    const deadlines = [this.awakeUntil, this.cue?.until ?? 0, (this.statusCueAt ?? -STATUS_CUE_MS) + STATUS_CUE_MS,
-      this.interaction ? this.interaction.at + 4001 : 0, ...this.cueQueue.map(cue => cue.at + CUE_STALE_MS),
-      this.pageSwapDue() ? this.blockedUntil : 0].filter(time => time > now);
+    // A page swap that waits for the write back-off is retried when it ends, with either display setting.
+    const swapAt = this.pageSwapDue() || this.splashSwapDue() ? Math.max(this.blockedUntil, this.timeoutUntil) : 0;
+    // The best waiting pop-up starts when the wearer stops talking, the quiet gap or the per-minute window ends, or it may replace the one on screen.
+    const next = this.cueQueue[0], waiting = next && !this.awakeUntil && !this.answerBusy() ? this.cueHoldUntil(next, now) : 0;
+    const deadlines = (this.displayMode !== "ambient" ? [swapAt] : [this.awakeUntil, this.cue?.until ?? 0, (this.statusCueAt ?? -STATUS_CUE_MS) + STATUS_CUE_MS,
+      this.interaction ? this.interaction.at + 4001 : 0, ...this.cueQueue.map(cue => cue.at + cue.staleMs), waiting,
+      this.suggestionDue, this.notice ? this.notice.at + NOTICE_MS : 0,
+      this.modeNoticeAt === undefined ? 0 : this.modeNoticeAt + MODE_NOTICE_MS,
+      swapAt]).filter(time => time > now && Number.isFinite(time));
     if (!deadlines.length) return;
     this.ambientTimer = setTimeout(() => {
       this.ambientTimer = undefined;
@@ -1171,6 +1646,12 @@ export class GlassesHud implements GlassesSurface {
   /** The glasses show the wrong one of the HUD page / blank ambient page (and the bridge can swap pages). */
   private pageSwapDue(): boolean {
     return this.initialized && this.page === "hud" && typeof this.bridge.rebuildPageContainer === "function" && this.ambientActive() !== this.pageAmbient;
+  }
+
+  /** The glasses show the page with the SPLASH container when they should not, or the other way round (connect / disconnect). */
+  private splashSwapDue(): boolean {
+    return this.initialized && this.page === "hud" && typeof this.bridge.rebuildPageContainer === "function" && this.imagesOn
+      && this.splashActive() !== this.pageSplash;
   }
 
   /** Gestures on the blank display: double-tap wakes the HUD; tap / swipe act on the pop-up only. */
@@ -1190,37 +1671,91 @@ export class GlassesHud implements GlassesSurface {
     if (this.glasses.manualPending) return HANDLED;
     const cue = this.cue;
     if (cue) {
+      // A tap on a line to say marks it said. It is never sent to Helix as a question.
+      if (cue.say && gesture === "click") { this.markSaid(cue.key.slice(2)); this.endCue(this.now()); return HANDLED; }
       const page = cue.page + (gesture === "up" ? -1 : 1);
-      if (page >= cue.pages.length) this.cue = undefined;
+      if (page >= cue.pages.length) this.endCue(this.now());
       else if (page >= 0) { cue.page = page; cue.until = this.now() + this.cueReadMs(cue); }
       return HANDLED;
     }
-    // Nothing on screen: a tap asks about the last few sentences (the answer pops up); swipes have nothing to turn.
-    return gesture === "click" ? { type: "askLocal" } : HANDLED;
+    // Nothing but the mode notice, or nothing at all: a tap asks about the last few sentences (the answer
+    // pops up) and closes the notice; it is never dropped without a sign. Swipes have nothing to turn.
+    if (gesture !== "click") return HANDLED;
+    this.modeNoticeAt = undefined;
+    return { type: "askLocal" };
   }
 
-  /** The blank display, or the answer / cue that is popping up on it. */
+  /** The wearer tapped a line to say: it is said, and not offered again on the glasses. */
+  private markSaid(text: string): void {
+    this.saidLines.add(text);
+    this.suggestionsCued.add(text);
+    if (this.saidLines.size > 200) this.saidLines.delete(this.saidLines.values().next().value!);
+    this.lastGesture = "said";
+    const said = this.snapshot?.suggestions.find(item => questionKey(item.question) === text);
+    try { this.options.onSaid?.({ ...(said ? { id: said.id } : {}), text: said ? oneLine(said.question) : text }); } catch (error) { this.reportRenderError(error); }
+  }
+  private modeNoticeShown(): boolean {
+    return this.modeNoticeAt !== undefined && this.now() - this.modeNoticeAt < MODE_NOTICE_MS;
+  }
+
+  /** What pops up on the hidden display now, as lines wrapped for `width` and at most `room` of them. */
+  private ambientPop(width: number, room: number): AmbientPop | undefined {
+    if (this.pager.text) {
+      const total = this.pager.pageCount, index = this.pager.pageIndex, streaming = this.pager.isStreaming, waiting = this.pager.waiting;
+      const last = index + 1 >= total;
+      // A page that is still filling stays top-left: centring it would move every line at each token.
+      const complete = !streaming || !last;
+      const marker = total > 1 || waiting > 0 ? `${index + 1}/${streaming ? "…" : total}${waiting ? ` +${waiting}` : ""}` : undefined;
+      const hint = !last ? "swipe ↓ more" : streaming ? undefined : waiting ? "tap: next answer" : this.pager.isCutOff ? "cut off" : undefined;
+      return { lines: fitLines(clean(this.pager.text).trim(), room, width), centred: complete, ...(marker ? { position: marker } : {}), ...(hint ? { hint } : {}) };
+    }
+    if (this.glasses.manualPending) {
+      const speaker = this.glasses.question?.speaker;
+      const about = speaker === "Local context" ? "About the last few sentences." : speaker === "Whole conversation" ? "Using the whole conversation." : "";
+      return { lines: fitLines(`Thinking…${about ? `\n\n${about}` : ""}`, room, width), centred: true };
+    }
+    const cue = this.cue;
+    if (cue) {
+      const more = cue.page + 1 < cue.pages.length;
+      return { lines: (cue.pages[cue.page] ?? "").split("\n").slice(0, room), centred: true,
+        ...(cue.pages.length > 1 ? { position: `${cue.page + 1}/${cue.pages.length}` } : {}), ...(more ? { hint: "swipe ↓ more" } : {}) };
+    }
+    if (this.modeNoticeShown()) return { lines: fitLines(`Mode: ${modeProfile(this.glasses.mode).label}`, room, width), centred: true };
+    return undefined;
+  }
+
+  /**
+   * The blank display, or the answer / cue that is popping up on it: one block of text for the one
+   * container of the ambient page (in `body`; the other panels do not exist there and stay blank).
+   * Content only. The last line carries a problem, gesture feedback, the page marker and a hint, when
+   * there is one; the content is centred in the lines above it.
+   */
   private composeAmbient(): HudFrame {
-    const cue = this.cue, answering = this.answerBusy();
-    const pop: BodyView | undefined = answering ? this.answerView()
-      : cue ? { label: cue.title, text: cue.pages[cue.page] ?? "", ...(cue.pages.length > 1 ? { position: `${cue.page + 1}/${cue.pages.length}` } : {}),
-        status: cue.page + 1 < cue.pages.length ? "swipe ↓ more" : "tap to close" } : undefined;
+    const box = this.ambientBox();
+    const answering = this.answerBusy();
+    const pop = this.ambientPop(box.width, box.lines - 1);
     if (answering) this.unseen.answer = 0; // an answer that popped up was seen
     const parts: string[] = [];
     const interaction = this.interactionText(), status = this.glasses.status;
+    // A problem leads the line: it is brief, and the rest is what gets shortened.
+    const problem = this.problemText();
+    if (problem) parts.push(problem);
     if (interaction) parts.push(interaction);
     else if (this.statusCueAt !== undefined && this.now() - this.statusCueAt < STATUS_CUE_MS) parts.push(status === "listening" ? "● listening" : status === "paused" ? "○ paused" : "○ mic off");
-    if (pop?.status) parts.push(pop.status);
-    if (this.glasses.error) parts.push(`! ${oneLine(this.glasses.error)}`);
-    const statusLine = parts.length ? ellipsize(parts.join(" · "), HUD_LINE_WIDTH.status) : "";
-    const title = pop ? ellipsize(`${pop.label}${pop.position ? ` ${pop.position}` : ""}`, HUD_LINE_WIDTH.header) || " " : " ";
-    return {
-      header: [title, statusLine].filter(part => part.trim()).join(" · ") || " ",
-      title,
-      status: rightAlign(statusLine, HUD_LINE_WIDTH.status) || " ",
-      body: pop ? fitLines(clean(pop.text), BODY_LINES, HUD_LINE_WIDTH.body).join("\n") || " " : " ",
-      caption: " ", mode: " ", views: " ",
-    };
+    if (pop?.position) parts.push(pop.position);
+    if (pop?.hint) parts.push(pop.hint);
+    const footer = parts.length ? ellipsize(parts.join(" · "), box.width) : "";
+    const room = footer ? box.lines - 1 : box.lines;
+    const lines: string[] = !pop ? [] : pop.centred ? centreBlock(pop.lines, box.width, room) : pop.lines.slice(0, room).map(line => line.trimEnd());
+    const body = ambientContent(lines, footer ? centreLine(footer, box.width) : "", box.lines - 1);
+    return { header: " ", title: " ", status: " ", body, caption: " ", mode: " ", views: " " };
+  }
+
+  /** "! message" for a session-ending error, or for NOTICE_MS after a transient problem. */
+  private problemText(): string | undefined {
+    if (this.glasses.error) return `! ${oneLine(this.glasses.error)}`;
+    const notice = this.notice;
+    return notice && this.now() - notice.at < NOTICE_MS ? `! ${oneLine(notice.text)}` : undefined;
   }
 
   /** An auto-shown answer returns to the previous view once it is gone. */
@@ -1238,6 +1773,8 @@ export class GlassesHud implements GlassesSurface {
     if (view === "qa") {
       const list = this.suggestions();
       const suggestion = list[Math.min(this.cursor.qa, list.length - 1)];
+      // A line to say is for the wearer to read aloud: the tap marks it said and asks Helix nothing.
+      if (suggestion && sayLine(suggestion)) { this.markSaid(questionKey(suggestion.question)); return HANDLED; }
       return suggestion ? { type: "ask", text: suggestion.question } : { type: "askLocal" };
     }
     if (view === "claims") {
@@ -1293,6 +1830,7 @@ export class GlassesHud implements GlassesSurface {
   private leaveAnswer(target: HudView): void {
     const restoring = target === this.returnView;
     this.pager.dismiss();
+    if (this.pager.text) return; // the next waiting answer took its place
     this.returnView = undefined;
     if (restoring) this.viewName = target; // keep that view's cursor (e.g. the Q&A highlight)
     else this.enter(target, 1);
@@ -1440,7 +1978,10 @@ export class GlassesHud implements GlassesSurface {
 
   /* ---------------- data views ---------------- */
 
-  private suggestions() { return (this.snapshot?.suggestions ?? []).slice(0, CAPS.suggestions); }
+  /** Suggested questions not yet said aloud (asked ones stay on the phone, struck out, until the SDK drops them). */
+  private suggestions(): KindedSuggestion[] {
+    return (this.snapshot?.suggestions ?? []).filter(item => !item.askedAt && !this.saidLines.has(questionKey(item.question))).slice(0, CAPS.suggestions);
+  }
   private conceptList() { return [...(this.snapshot?.concepts ?? [])].reverse().slice(0, CAPS.concepts); }
   private claimList(): CopilotClaim[] { return [...(this.snapshot?.claims ?? [])].reverse().slice(0, CAPS.claims); }
   private selectedConcept(): CopilotConcept | undefined {
@@ -1490,11 +2031,11 @@ export class GlassesHud implements GlassesSurface {
     return pages;
   }
 
-  private lastAnswerText(): string {
+  private lastAnswer(): FeedItem | undefined {
     const feed: readonly FeedItem[] = this.snapshot?.feed ?? [];
-    const answer = [...feed].reverse().find(item => item.kind === "answer" && !item.streaming && item.body.trim());
-    return answer?.body.trim() ?? "";
+    return [...feed].reverse().find(item => item.kind === "answer" && !item.streaming && item.body.trim());
   }
+  private lastAnswerText(): string { return this.lastAnswer()?.body.trim() ?? ""; }
   private recallPages(): string[] {
     const text = this.lastAnswerText();
     return text ? paginateAnswer(clean(text), ANSWER_LAYOUT) : [];
@@ -1504,16 +2045,20 @@ export class GlassesHud implements GlassesSurface {
 
   private refresh(): void {
     this.stepAmbient();
+    this.syncLayout();
     this.frameValue = this.compose();
     const now = this.now();
-    for (const key of PANEL_ORDER) {
-      if (this.sent.get(key) === panelText(this.frameValue, key)) this.dirtySince.delete(key);
+    for (const key of this.pageKeys()) {
+      if (this.sent.get(key) === this.wanted(key)) this.dirtySince.delete(key);
       else if (!this.dirtySince.has(key)) this.dirtySince.set(key, now);
     }
     this.schedule();
     // Connect / disconnect: swap to the page with (or without) the opaque SPLASH container.
     // Ambient display: swap between the blank page and the HUD page (wake, idle, session start / end).
-    const swap = (this.imagesOn && this.splashActive() !== this.pageSplash) || (this.pageSwapDue() && now >= this.blockedUntil);
+    // A rejected swap is retried after the write back-off, never at once. While the ambient page is held
+    // back, the text of the page that is up goes out first (send() comes back here when it is done).
+    const swap = now >= this.timeoutUntil && now >= this.blockedUntil && (this.splashSwapDue() || this.pageSwapDue())
+      && !(this.ambientHeld && this.dirty().length);
     if (this.initialized && this.page === "hud" && !this.rebuilding && swap) void this.rebuild("hud", false);
     this.updateImages();
     this.publishMirror();
@@ -1521,7 +2066,8 @@ export class GlassesHud implements GlassesSurface {
   }
 
   private compose(): HudFrame {
-    if (this.ambientActive()) return this.composeAmbient();
+    this.frameAmbient = this.ambientActive();
+    if (this.frameAmbient) return this.composeAmbient();
     const status = this.glasses.status;
     const active = ACTIVE.includes(status) || status === "failed";
     // v0.11: the native MENU sits in the rail, so the view stays visible; only the text fallback uses the BODY.
@@ -1624,16 +2170,18 @@ export class GlassesHud implements GlassesSurface {
     if (glasses.status === "failed") {
       return { label: "LIVE", text: `Problem: ${oneLine(glasses.error ?? "Helix stopped.")}\n\nCheck the phone, then tap to try again.` };
     }
-    const items = this.ordered(["concept", "conflict", "ask", "verification", "fact-check", "fact", "todo"]);
+    const items = this.ordered(["cue", "concept", "conflict", "ask", "verification", "fact-check", "fact", "todo"]);
     if (!items.length) {
       const text = glasses.status === "listening"
-        ? "Listening…\n\nConcepts, lookups, claims and\nquestions appear as people talk."
+        ? this.snapshot?.cuesEnabled ? "Listening…\n\nCues, checks and claims\nappear as people talk." : "Listening…\n\nConcepts, lookups, claims and\nquestions appear as people talk."
         : "Mic is off.\n\nHold to talk, or start listening\non your phone or in the menu.";
       return { label: "LIVE", text };
     }
     const [newest, ...older] = items;
     const room = older.length ? 4 : BODY_LINES;
     const head = fitLines(clean(newest!.live), room, HUD_LINE_WIDTH.body);
+    // A live cue read in full here (the HUD is woken) does not pop up again when the display is hidden.
+    if (newest!.kind === "cue" && !head.at(-1)?.endsWith("…")) this.cueQueue = this.cueQueue.filter(cue => cue.key !== newest!.key);
     const lines = [...head];
     const left = BODY_LINES - head.length - 1;
     if (left > 0 && older.length) {
@@ -1648,11 +2196,17 @@ export class GlassesHud implements GlassesSurface {
     if (this.pager.text) {
       const total = this.pager.pageCount;
       const streaming = this.pager.isStreaming;
-      const they = this.answerKind === "they", key = this.answerKind === "self";
+      const info = this.shownAnswer();
+      const they = info.kind === "they", key = info.kind === "self";
       const page = wrapText(clean(this.pager.text).trim(), HUD_LINE_WIDTH.body);
-      const question = they || key ? ellipsize(`${key ? "You: " : "Q: "}${oneLine(glasses.question?.text ?? "")}`, HUD_LINE_WIDTH.body) : undefined;
-      return { label: they ? "◆ THEY ASKED" : key ? "§ ANSWER KEY" : VIEW_LABEL.answer, position: `${this.pager.pageIndex + 1}/${streaming ? "…" : total}`,
-        status: streaming ? "answering" : this.pager.pageIndex + 1 < total ? "swipe ↓ more" : they ? "answer · tap to close" : key ? "key · tap to close" : "tap to close",
+      const question = they || key ? ellipsize(`${key ? "You: " : "Q: "}${oneLine(info.question ?? "")}`, HUD_LINE_WIDTH.body) : undefined;
+      // "+1": another answer is waiting behind this one. Candidate mode: the answer is a reply to say.
+      const waiting = this.pager.waiting, last = this.pager.pageIndex + 1 >= total;
+      const close = waiting ? "tap: next answer" : this.pager.isCutOff ? "cut off · tap to close"
+        : they ? `${info.reply ? "reply" : "answer"} · tap to close` : key ? "key · tap to close" : "tap to close";
+      return { label: they ? (info.reply ? "◆ YOUR REPLY" : "◆ THEY ASKED") : key ? "§ ANSWER KEY" : VIEW_LABEL.answer,
+        position: `${this.pager.pageIndex + 1}/${streaming ? "…" : total}${waiting ? ` +${waiting}` : ""}`,
+        status: streaming ? "answering" : !last ? "swipe ↓ more" : close,
         text: [...(question ? [question] : []), ...page].join("\n") };
     }
     if (glasses.manualPending) {
@@ -1667,7 +2221,10 @@ export class GlassesHud implements GlassesSurface {
       return { label: VIEW_LABEL.answer, text: "No answer yet.\n\nTap: ask about the last few lines.\nMenu (double-tap): the whole talk." };
     }
     const index = Math.min(this.cursor.answer, pages.length - 1);
-    return { label: VIEW_LABEL.answer, position: `${index + 1}/${pages.length}`, status: "last answer",
+    // A finished answer recalled later is labelled with its age, so it is not read as the current one.
+    const seenAt = this.answerSeenAt.get(this.lastAnswer()?.id ?? "");
+    const age = seenAt === undefined ? "" : ageText(this.now() - seenAt);
+    return { label: VIEW_LABEL.answer, position: `${index + 1}/${pages.length}`, status: age ? `last · ${age}` : "last answer",
       text: wrapText(clean(pages[index]!).trim(), HUD_LINE_WIDTH.body).join("\n") };
   }
 
@@ -1679,12 +2236,15 @@ export class GlassesHud implements GlassesSurface {
         ? "Nothing to say yet.\n\nPrompts for you appear here\nas the talk develops."
         : "Suggestions are off in this mode.\n\nDouble-tap: menu ▶ Mode to change." };
     }
+    // On screen here: these do not pop up again on the ambient display.
+    for (const suggestion of suggestions) this.suggestionsCued.add(questionKey(suggestion.question));
     const selected = Math.min(this.cursor.qa, suggestions.length - 1);
     const room = BODY_LINES - (suggestions.length - 1);
     const lines: string[] = [];
     suggestions.forEach((suggestion, index) => {
       const marker = `${CIRCLED[index] ?? index + 1} `;
-      const question = oneLine(suggestion.question);
+      // Candidate mode: "Q:" marks a question the other side may ask next (tap for a reply to say).
+      const question = `${theyMayAsk(suggestion) ? "Q: " : ""}${oneLine(suggestion.question)}`;
       const lead = hudTextWidth("▶ ");
       if (index === selected) {
         const hang = indent(lead + hudTextWidth(marker));
@@ -1694,7 +2254,8 @@ export class GlassesHud implements GlassesSurface {
         lines.push(ellipsize(`${indent(lead)}${marker}${question}`, HUD_LINE_WIDTH.body));
       }
     });
-    return { label: this.askLabel(), position: `${selected + 1}/${suggestions.length}`, status: "say it · tap: answer", text: lines.join("\n") };
+    // A line to say has no answer to fetch: the tap only marks it said.
+    return { label: this.askLabel(), position: `${selected + 1}/${suggestions.length}`, status: sayLine(suggestions[selected]!) ? "say it" : "say it · tap: answer", text: lines.join("\n") };
   }
 
   /** Verdict lines for a verify target: pending, result (word + summary) or nothing. */
@@ -1769,12 +2330,13 @@ export class GlassesHud implements GlassesSurface {
       // MENU: the gesture hint matters more than the clock in the narrow status area.
       if (body.status) parts.push(body.status);
     } else {
+      const problem = this.problemText();
+      if (problem) parts.push(problem);
       const interaction = this.interactionText();
       if (interaction) parts.push(interaction);
       else parts.push(this.micText());
       if (body.status) parts.push(body.status);
       else if (this.viewName === "live" && this.fresh > 0) parts.push(`${this.fresh > 9 ? "9+" : this.fresh} new`);
-      if (this.glasses.error) parts.push(`! ${oneLine(this.glasses.error)}`);
     }
     // Without images (no badge) the mode is a text tag that stays visible: the rest is shortened first.
     const mode = modeProfile(this.glasses.mode);
@@ -1897,9 +2459,11 @@ export class GlassesHud implements GlassesSurface {
       let ok = false;
       const startedAt = this.now();
       try {
-        const result = await this.bridge.updateImageRawData!(new ImageRawDataUpdate({ containerID: container.containerID, containerName: container.containerName, imageData: this.imageBytes(want) }));
+        const result = await withDeadline(this.bridge.updateImageRawData!(new ImageRawDataUpdate({ containerID: container.containerID, containerName: container.containerName, imageData: this.imageBytes(want) })),
+          PAGE_WRITE_DEADLINE_MS, `${container.containerName} image update`);
         ok = typeof result !== "string" || ImageRawDataUpdateResult.isSuccess(ImageRawDataUpdateResult.normalize(result));
-      } catch { ok = false; }
+        if (generation === this.generation) this.writeAnswered();
+      } catch (error) { ok = false; if (error instanceof BridgeTimeoutError && generation === this.generation) this.writeUnanswered("image", error); }
       // Even docs: `success` means accepted, not displayed; a full-size (288x144) image takes about
       // 800 ms to reach the glasses and 100 ms is the floor between image sends.
       const airtime = this.writeGap ? 100 + Math.round(800 * (container.width * container.height) / (288 * 144)) : 0;
@@ -1947,13 +2511,41 @@ export class GlassesHud implements GlassesSurface {
 
   /* ---------------- transport ---------------- */
 
+  /** Text containers of the page on the glasses, in write order. Nothing else may be written: a write to a container the page does not have is never answered. */
+  private pageKeys(): readonly ContainerKey[] {
+    return this.page === "menu" ? MENU_ORDER : this.pageAmbient ? AMBIENT_ORDER : PANEL_ORDER;
+  }
+
+  /**
+   * Text `key` should show for `frame` (the frame last composed). The ambient container shows the pop-up
+   * block; while a wake swap is still due it carries the view text, so the text menu stays usable when the
+   * glasses reject the HUD page. On the HUD page a full-canvas pop-up is not drawn in the smaller BODY box:
+   * the box stays blank for the moment the swap takes. When the swap is held back (ambientHeld) the frame is
+   * composed for the BODY box instead and is drawn there.
+   */
+  private wanted(key: ContainerKey, frame: HudFrame = this.frameValue): string {
+    if (key === "ambient") return frame.body;
+    if (key === "body" && this.frameAmbient && this.fullCanvas) return " ";
+    return panelText(frame, key);
+  }
+
+  /** A page was accepted with `frame`: its containers show that text, and no other container exists. */
+  private markPageSent(frame: HudFrame): void {
+    const at = this.now();
+    this.sent.clear();
+    this.dirtySince.clear();
+    this.awaited.clear(); // a late answer to an older text write no longer counts
+    for (const key of ALL_CONTAINERS) this.sentSeq.set(key, this.writeSeq);
+    for (const key of this.pageKeys()) { this.sent.set(key, this.wanted(key, frame)); this.sentAt.set(key, at); }
+  }
+
   private hudPage(frame: HudFrame, splash = this.splashActive(), ambient = false): Partial<CreateStartUpPageContainer> {
     if (ambient) {
-      // Blank ambient page: the same text containers (BODY still the one event-capture container), no frame border, no images.
-      const panels = PANEL_ORDER.map(key => new TextContainerProperty(panelProperty(key, panelText(frame, key))));
-      return { containerTotalNum: panels.length, textObject: panels, menuObject: osMenu() };
+      // Hidden display: ONE text container over the canvas (it captures the gestures), no frame border, no images.
+      const panel = new TextContainerProperty(containerProperty(HUD_AMBIENT_PANEL, this.wanted("ambient", frame)));
+      return { containerTotalNum: 1, textObject: [panel], menuObject: osMenu() };
     }
-    const textObject = [new TextContainerProperty(frameProperty()), ...PANEL_ORDER.map(key => new TextContainerProperty(panelProperty(key, panelText(frame, key))))];
+    const textObject = [new TextContainerProperty(frameProperty()), ...PANEL_ORDER.map(key => new TextContainerProperty(panelProperty(key, this.wanted(key, frame))))];
     // Declaration order is drawing order: images after the BODY so the splash draws on top of it.
     const keys = splash ? (["mascot", "badge", "splash"] as const) : (["mascot", "badge"] as const);
     const imageObject = this.imagesOn ? keys.map(key => new ImageContainerProperty({ ...HUD_IMAGES[key] })) : [];
@@ -1966,7 +2558,7 @@ export class GlassesHud implements GlassesSurface {
     const list = HUD_MENU_LIST;
     const imageObject = this.imagesOn ? (["mascot", "badge"] as const).map(key => new ImageContainerProperty({ ...HUD_IMAGES[key] })) : [];
     const textObject = [new TextContainerProperty(frameProperty()),
-      ...(["body", "header", "status", "caption", "mode"] as const).map(key => new TextContainerProperty({ ...panelProperty(key, panelText(frame, key)), isEventCapture: 0 }))];
+      ...MENU_ORDER.map(key => new TextContainerProperty({ ...panelProperty(key, this.wanted(key, frame)), isEventCapture: 0 }))];
     return {
       containerTotalNum: textObject.length + 1 + imageObject.length,
       ...(imageObject.length ? { imageObject } : {}),
@@ -1999,32 +2591,35 @@ export class GlassesHud implements GlassesSurface {
       const splash = target === "hud" && this.splashActive();
       const ambient = target === "hud" && this.ambientActive();
       if (!force && target === this.page && (target === "menu" || (splash === this.pageSplash && ambient === this.pageAmbient))) return true;
-      this.frameValue = this.compose();
+      // The ambient page is composed for its own container, also while pop-ups are held in the BODY box.
+      this.buildingAmbient = ambient;
+      try { this.frameValue = this.compose(); } finally { this.buildingAmbient = false; }
       const frame = this.frameValue;
       let ok = false;
       const startedAt = this.now();
       try {
-        ok = await this.bridge.rebuildPageContainer(new RebuildPageContainer(target === "menu" ? this.menuPage(frame) : this.hudPage(frame, splash, ambient)));
-      } catch (error) { this.reportRenderError(error); }
+        ok = await withDeadline(this.bridge.rebuildPageContainer(new RebuildPageContainer(target === "menu" ? this.menuPage(frame) : this.hudPage(frame, splash, ambient))),
+          PAGE_WRITE_DEADLINE_MS, "page rebuild");
+        // An accepted page is the full re-push: nothing more is owed.
+        if (generation === this.generation && ok) { this.repushOwed = false; this.writeAnswered(); }
+      } catch (error) {
+        if (error instanceof BridgeTimeoutError) { if (generation === this.generation) this.writeUnanswered("page", error); }
+        else this.reportRenderError(error);
+      }
       recordDiagnostic("glasses-page", `${force ? "re-push" : target === "menu" ? "menu" : ambient !== this.pageAmbient ? (ambient ? "ambient" : "wake") : splash !== this.pageSplash ? "connect/disconnect" : "menu close"} · ${this.lastGesture || "-"} · ${ok ? "ok" : "rejected"} ${((this.now() - startedAt) / 1000).toFixed(1)} s`);
       this.nextWriteAt = this.now() + (this.writeGap ? Math.max(300, this.writeGap * 3) : 0); // a new page needs longer to settle
       this.noteLatency("page", this.now() - startedAt);
       if (generation !== this.generation) return false;
       if (!ok) {
         if (target === "menu" && this.menu) { this.menu.native = false; this.page = "hud"; }
-        this.blockedUntil = this.now() + 1000;
+        this.blockedUntil = Math.max(this.blockedUntil, this.now() + 1000);
         return false;
       }
       this.page = target;
       this.pageSplash = splash;
       this.pageAmbient = ambient;
       this.rebuildAt = this.now();
-      const at = this.now();
-      for (const key of PANEL_ORDER) {
-        if (key === "views" && target === "menu") continue;
-        this.sent.set(key, panelText(frame, key)); this.sentAt.set(key, at);
-      }
-      if (target === "menu") this.sent.set("views", frame.views); // the list is in its place
+      this.markPageSent(frame);
       this.imagesSent.clear(); // rebuilt image containers start empty
       return true;
     }).finally(() => {
@@ -2045,14 +2640,19 @@ export class GlassesHud implements GlassesSurface {
   }
 
   /** Containers that exist on the current page and differ from what was sent. */
-  private dirty(): PanelKey[] {
-    return PANEL_ORDER.filter(key => !(key === "views" && this.page === "menu") && this.sent.get(key) !== panelText(this.frameValue, key));
+  private dirty(): ContainerKey[] {
+    return this.pageKeys().filter(key => this.sent.get(key) !== this.wanted(key));
   }
 
-  private dueAt(key: PanelKey): number {
+  private dueAt(key: ContainerKey): number {
     const since = this.dirtySince.get(key) ?? this.now();
-    const interval = this.slowUntil > this.now() ? Math.max(this.intervals[key], key === "caption" ? SLOW_CAPTION_MS : SLOW_PANEL_MS) : this.intervals[key];
-    return Math.max(since + this.debounce, (this.sentAt.get(key) ?? 0) + interval, this.blockedUntil);
+    let interval = this.slowUntil > this.now() ? Math.max(this.intervals[key], key === "caption" ? SLOW_CAPTION_MS : SLOW_PANEL_MS) : this.intervals[key];
+    // A streaming answer changes at every token: a few body writes per page are enough.
+    if ((key === "body" || key === "ambient") && this.pager.text && this.pager.isStreaming) interval = Math.max(interval, STREAMING_BODY_MS);
+    const due = Math.max(since + this.debounce, (this.sentAt.get(key) ?? 0) + interval, this.blockedUntil);
+    // This very text is on its way in a write that passed its deadline: wait for the late answer first.
+    const awaited = this.awaited.get(key);
+    return awaited && awaited.content === this.wanted(key) ? Math.max(due, awaited.until) : due;
   }
 
   private schedule(): void {
@@ -2071,6 +2671,8 @@ export class GlassesHud implements GlassesSurface {
     const operation = this.writePanels(this.generation, force).finally(() => {
       if (this.inFlight === operation) this.inFlight = undefined;
       this.schedule();
+      // The held-back ambient page waited for this text: try the swap again now.
+      if (this.ambientHeld && !this.disposed && !this.dirty().length) { try { this.refresh(); } catch (error) { this.reportRenderError(error); } }
       if (!this.inFlight && !this.disposed) this.pumpImages();
     });
     this.inFlight = operation;
@@ -2078,40 +2680,122 @@ export class GlassesHud implements GlassesSurface {
   }
 
   private async writePanels(generation: number, force: boolean): Promise<void> {
-    for (const key of PANEL_ORDER) {
+    // Only containers of the page on the glasses. The page changes in rebuild() alone, which waits for this loop.
+    for (const key of this.pageKeys()) {
       if (!this.initialized || generation !== this.generation || this.rebuilding) return;
-      if (key === "views" && this.page === "menu") continue; // the view list is replaced by the MENU list
-      const content = panelText(this.frameValue, key);
+      const content = this.wanted(key);
       if (this.sent.get(key) === content) continue;
       if (!force && this.dueAt(key) > this.now()) continue;
-      const panel = HUD_PANELS[key];
+      const panel = containerOf(key);
       try {
         const gap = this.nextWriteAt - this.now();
         if (gap > 0) {
           await new Promise(done => setTimeout(done, gap));
           if (!this.initialized || generation !== this.generation || this.rebuilding) return;
-          if (panelText(this.frameValue, key) !== content) continue; // changed while waiting: next pass sends the newer text
+          if (this.wanted(key) !== content) continue; // changed while waiting: next pass sends the newer text
         }
         const startedAt = this.now();
-        const accepted = await this.bridge.textContainerUpgrade(new TextContainerUpgrade({
+        const seq = ++this.writeSeq;
+        this.awaited.delete(key); // a newer write of this container replaces the one still waited for
+        const call = this.bridge.textContainerUpgrade(new TextContainerUpgrade({
           containerID: panel.containerID, containerName: panel.containerName, content,
         }));
+        let accepted: boolean;
+        try {
+          accepted = await withDeadline(call, TEXT_WRITE_DEADLINE_MS, `${panel.containerName} text update`);
+        } catch (error) {
+          if (error instanceof BridgeTimeoutError && generation === this.generation) this.awaitLateAnswer(key, content, seq, startedAt, call, generation);
+          throw error;
+        }
         this.nextWriteAt = this.now() + this.writeGap;
         this.noteLatency("text", this.now() - startedAt);
         if (generation !== this.generation) return;
         if (!accepted) throw new Error(`G2 rejected the ${panel.containerName} text update`);
         this.sent.set(key, content);
         this.sentAt.set(key, this.now());
-        if (panelText(this.frameValue, key) === content) this.dirtySince.delete(key);
+        this.sentSeq.set(key, seq);
+        if (this.wanted(key) === content) this.dirtySince.delete(key);
         else this.dirtySince.set(key, this.now());
+        if (this.writeAnswered()) return; // the re-push carries every container
       } catch (error) {
         if (generation !== this.generation) return;
-        // Back off one second before retrying any container.
-        this.blockedUntil = this.now() + 1000;
+        // Back off one second before retrying any container (longer after an unanswered write).
+        this.blockedUntil = Math.max(this.blockedUntil, this.now() + 1000);
+        if (error instanceof BridgeTimeoutError) this.writeUnanswered("text", error);
         this.options.onError?.(error instanceof Error ? error : new Error(String(error)));
         return;
       }
     }
+  }
+
+  /**
+   * A text write passed its deadline. The call cannot be cancelled and on a link that is steadily slower
+   * than the deadline it still arrives: the same text is held back until TEXT_LATE_ANSWER_MS after the
+   * write started (the queue goes on with the other containers after the back-off), and an "accepted"
+   * that comes late marks the container as sent. Without this the first changed container would be sent
+   * again after every back-off and the ones behind it never.
+   */
+  private awaitLateAnswer(key: ContainerKey, content: string, seq: number, startedAt: number, call: Promise<boolean>, generation: number): void {
+    this.awaited.set(key, { content, seq, until: startedAt + TEXT_LATE_ANSWER_MS });
+    const settled = (accepted: boolean): void => {
+      if (this.awaited.get(key)?.seq === seq) this.awaited.delete(key);
+      if (this.disposed || generation !== this.generation) return;
+      if (!accepted || !this.initialized || seq <= (this.sentSeq.get(key) ?? 0) || !this.pageKeys().includes(key)) { this.schedule(); return; }
+      const now = this.now();
+      this.sent.set(key, content);
+      this.sentAt.set(key, now);
+      this.sentSeq.set(key, seq);
+      if (this.wanted(key) === content) this.dirtySince.delete(key);
+      else if (!this.dirtySince.has(key)) this.dirtySince.set(key, now);
+      recordDiagnostic("bridge-timeout", `${containerOf(key).containerName} text update answered late · ${((now - startedAt) / 1000).toFixed(1)} s`);
+      // The link answers: the back-off ends, and with no write left unknown no re-push is owed.
+      this.timeouts = 0;
+      if (this.blockedUntil <= this.timeoutUntil) this.blockedUntil = Math.min(this.blockedUntil, now);
+      this.timeoutUntil = 0;
+      this.unknownWrites = Math.max(0, this.unknownWrites - 1);
+      if (!this.unknownWrites) this.repushOwed = false;
+      if (this.timeoutTimer) clearTimeout(this.timeoutTimer);
+      this.timeoutTimer = undefined;
+      if (this.timer) clearTimeout(this.timer); // it was set for the end of the back-off
+      this.timer = undefined;
+      try { this.refresh(); } catch (cause) { this.reportRenderError(cause); }
+    };
+    call.then(settled, () => settled(false));
+  }
+
+  /**
+   * A glasses write got no answer within its deadline: it counts as failed (nothing is marked as sent;
+   * only a text write may still be answered late, see awaitLateAnswer). All writes pause for a growing back-off, so retries do not add a call per
+   * deadline to a host that is already behind, and the HUD goes into its lighter mode.
+   */
+  private writeUnanswered(kind: "text" | "image" | "page", error: BridgeTimeoutError): void {
+    const now = this.now();
+    const wait = writeTimeoutBackoff(++this.timeouts);
+    this.timeoutUntil = now + wait;
+    this.blockedUntil = Math.max(this.blockedUntil, this.timeoutUntil);
+    this.repushOwed = true;
+    this.unknownWrites += 1;
+    recordDiagnostic("bridge-timeout", `${error.message} · next glasses write in ${wait / 1000} s`);
+    if (kind === "text") this.noteLatency(kind, TEXT_WRITE_DEADLINE_MS); // image and page writes report their own duration
+    // Page swaps wait for the back-off too; this wakes them (and the text queue) when it is over.
+    if (this.timeoutTimer) clearTimeout(this.timeoutTimer);
+    this.timeoutTimer = setTimeout(() => {
+      this.timeoutTimer = undefined;
+      if (this.disposed) return;
+      try { this.refresh(); } catch (cause) { this.reportRenderError(cause); }
+    }, wait);
+  }
+
+  /** The glasses answered a write. After unanswered ones, redraw the whole page once (returns true then). */
+  private writeAnswered(): boolean {
+    this.timeouts = 0;
+    this.unknownWrites = 0;
+    if (!this.repushOwed) return false;
+    this.repushOwed = false;
+    if (this.disposed || !this.initialized || !this.bridge.rebuildPageContainer) return false;
+    this.lastGesture = "after unanswered write";
+    void this.rebuild(this.menu?.native ? "menu" : "hud", true);
+    return true;
   }
 
   /** A glasses write took `ms`. Slow answers put the HUD in a lighter mode for SLOW_HOLD_MS. */
@@ -2196,7 +2880,10 @@ function frameProperty(): Partial<TextContainerProperty> {
 }
 
 function panelProperty(key: PanelKey, content: string): Partial<TextContainerProperty> {
-  const panel = HUD_PANELS[key];
+  return containerProperty(HUD_PANELS[key], content);
+}
+
+function containerProperty(panel: typeof HUD_AMBIENT_PANEL | (typeof HUD_PANELS)[PanelKey], content: string): Partial<TextContainerProperty> {
   return {
     containerID: panel.containerID, containerName: panel.containerName,
     xPosition: panel.xPosition, yPosition: panel.yPosition, width: panel.width, height: panel.height,

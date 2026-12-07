@@ -2,6 +2,8 @@
 
 Goal: show that a whole conversation (an interview, a technical discussion, a regular meeting) runs through the Helix pipeline to the end. That means every detected question gets an answer, the copilot lane produces a summary, concepts, conflicts and asks, and nothing hangs or fails.
 
+Live cues (when an insight appears relative to the words that triggered it, and whether it was worth showing) are measured separately, by replaying a reference record: see [CUES.md](CUES.md).
+
 There are three layers:
 
 | Layer | Where | Network | Proves |
@@ -19,8 +21,13 @@ All three layers use one source, `apps/g2-plugin/src/rehearsal-scripts.json`. `r
 | `mock-interview-ml` | interview | Perception/ML interview practice: TensorRT and edge deployment questions, the acronym `CDTF`, a request not phrased as a question ("I'd like to hear about a time you dealt with a tight latency budget."), and a self-contradiction (30 FPS, later "about 12 FPS on Orin") |
 | `hardware-planning` | technical | Robot compute planning: an implicit lookup ("Jetson devices are hard to order and have a long lead time right now"), an implicit proposal ("the architecture is 16 GB RAM with a 1 TB SSD"), a budget conflict ($40,000 vs $25,000), and the terms CDTF, NVMe and ROS 2 |
 | `team-standup` | meeting | Decisions, owners, a ship-date change (Friday, then next Wednesday), and questions |
+| `interview-interviewer` | interview | Interview harness (section 4): you interview a backend candidate, mode `interviewer` |
+| `interview-candidate` | interview | Interview harness (section 4): you are the candidate, mode `interviewee` |
+| `talk-being-present` | talk | Talk scenario (section 5): you listen to a podcast on being present, mode `general` (Meeting). One other speaker for several minutes, garbled lines, Chinese and Korean fragments, rhetorical questions, three one-word wearer turns |
 
 Each script has `expectations` (concepts, conflict, lookups, proposes, questions, implicitQuestions). The tests and the harness check results against them.
+
+The two `interview-*` scripts and `talk-being-present` also state an outcome on every line (sections 4 and 5). They contain lines that must not be answered, so the suites of section 2, which expect every detected question to be answered, leave them out.
 
 ## 1. In-app rehearsal
 
@@ -114,6 +121,145 @@ Behavior:
   - 4: unmet script expectations, only with `--strict`
 
 Options: `--model` (default `DEFAULT_ANSWER_MODEL`), `--copilot-model` (default `DEFAULT_COPILOT_MODEL`), `--mode`, `--no-copilot`, `--no-web`, `--drain-ms`.
+
+## 4. Interview harness (no key, no network)
+
+The interview harness answers one question: in an interview, was each question answered once, in order, and could the wearer read the answer in time. It runs the real app on a fake G2 bridge and the fake provider of section 2, and it can make the provider fail.
+
+| Part | File |
+|---|---|
+| Browser page | `apps/g2-plugin/qa/interview.html`, `qa/interview.ts` |
+| Timeline, report, fake glasses, fake microphone and speech-to-text | `apps/g2-plugin/tests/interview-harness.ts` |
+| The same scenarios under vitest | `apps/g2-plugin/tests/interview-scenario.test.ts`, `tests/interview-rig.ts` |
+| Fault injection | `createFakeOpenAI().injectFault()` in `tests/fake-openai.ts` |
+
+### Run it in a browser
+
+```bash
+npm run build -w @helix/conversation-sdk
+npm run dev -w @helix/g2-plugin
+# open http://localhost:5173/qa/interview.html
+```
+
+The page connects and starts listening by itself. The real app is on top, with its "On your glasses" mirror. The panel below it, in a dashed orange frame marked TEST HARNESS, has the script picker, speed, the fault buttons and the live report.
+
+| URL flag | Meaning |
+|---|---|
+| `?script=interview-interviewer` | Script to select (any id from the table above) |
+| `?mode=interviewee` | Mode to start in. Playing a script switches to the script's own mode |
+| `?speed=4` | Pauses between lines divided by this |
+| `?path=audio` | Speak the lines through the fake microphone and the fake speech-to-text socket instead of typing them |
+| `?fault=http-500-once` | Faults to inject first, comma separated. `slow-first-token:2500`, `cut-off:4` and `burst:6:150` take numbers |
+| `?autoplay=1` | Inject the faults, play the script, then log `INTERVIEW_DONE`. `window.__interviewResult` resolves with the report |
+| `?writeMs=150` | Time one glasses write takes. Default 0 |
+
+From the console:
+
+```js
+await __interview.play("interview-candidate", { speed: 2 })   // resolves with the report
+await __interview.say("How do you test a migration?", "other") // speaker: self | other | unknown
+await __interview.setMode("interviewer")
+await __interview.fault("http-500-once")   // slow-first-token | http-500-once | http-500-always | http-401
+                                           // malformed-event | cut-off | bad-copilot-json | burst | none
+await __interview.burst(6, 150)            // 6 alternating lines, 150 ms apart
+__interview.timeline()                     // ordered records { t, kind, text, id, data }
+__interview.report()                       // per-question rows, violations, summary
+```
+
+### The two scripts
+
+`interview-interviewer` (21 lines) and `interview-candidate` (22 lines) are ordinary interview talk with awkward lines in it. Each line has `expect`: `answer`, `answer-key` (the wearer's own question in Interviewer mode) or `none`. `questions` lists the questions that should each get one answer. `case` names the awkward line:
+
+| case | Line | Expected |
+|---|---|---|
+| `no-question-mark` | "I'd like to hear about…" | answered once |
+| `two-questions` | Two questions in one line | both answered, in order |
+| `rhetorical` | A rhetorical question from the other side right after the wearer's question | not answered |
+| `repeat` | The same question again a few lines later | answered once more |
+| `topic-change` | "Let's move on to system design." | not answered |
+| `fragment` | "And then?" | not answered |
+| `long-question` | Three sentences of context, then the question | answered once |
+| `own-question` (candidate script) | The wearer asks the interviewer something | no answer key |
+
+### Reading the report
+
+One row per expected question, plus one row for every other question the app detected.
+
+| Column | Meaning |
+|---|---|
+| `expect` | `answer`, `answer-key`, `none`, or `unspecified` for a line typed with `say()` |
+| `timesAnswered` | Answers that finished for this question. `attempts` counts answers that produced at least one token |
+| `via` | `answer`, or `copilot-ask` when the line was not detected as a question and the copilot's implicit-ask lane answered it later |
+| `msToFirstToken` | Line heard to first answer token |
+| `msToVisible` | Line heard to answer text in the glasses BODY container |
+| `msTokenToVisible` | First token to answer text on the glasses. More than 1500 ms is a violation |
+| `finalState` | `answered`, `partial` (cut off, kept), `failed` (error), `superseded` (a later answer replaced it before it finished), `not-answered` (detected, never started), `not-detected`, `ignored` (nothing was expected and nothing happened), `streaming` |
+| `faults` | Injected faults that hit a provider request for this question |
+| `ok` | Expected one answer and got exactly one complete answer, or expected none and no answer was started |
+
+`violations` lists every row that is not ok and, across rows: answers out of order, an answer never shown or shown late, an answer that an error cleared from the glasses, a line that was never heard, and, in Interviewer mode, no suggested question popping up on the glasses. `summary` counts them: `answeredOnce`, `missed`, `answeredTwice`, `unexpectedAnswers`, `lostToFault`, `answersClearedByError`, the medians, and the suggestion counts.
+
+The timeline has these kinds: `line.heard`, `question.detected`, `answer.first-token`, `answer.completed`, `answer.partial`, `answer.failed`, `glasses.answer-visible`, `glasses.answer-hidden` (reason `replaced`, `expired`, `error` or `cleared`), `suggestions.changed`, `glasses.suggestion-shown` (with `ambient`: the HUD was not woken), `notice.shown` (phone or glasses), `ask.answered`, `fault.injected`, `mode.changed`. "On the glasses" means the text is in what the fake bridge last received for the BODY container.
+
+### Vitest
+
+```bash
+cd apps/g2-plugin && npx vitest run tests/interview-scenario.test.ts
+INTERVIEW_BASELINE_DIR=/tmp/interview npx vitest run tests/interview-scenario.test.ts -t baseline   # report + timeline JSON per run
+```
+
+The tests use fake timers, so a two-minute script takes about 100 ms and gives the same numbers every time. A plain `it` is behaviour that works. An `it.fails` is behaviour that is still being built; its name says what it waits for and which weakness it pins. When the behaviour arrives, the test starts passing, vitest reports it as failed, and you change `it.fails` to `it`.
+
+### What the interview harness cannot show
+
+- Typed lines skip speech-to-text, turn detection and speaker attribution. `?path=audio` runs turn detection and speaker roles on synthetic noise, with a transcript that is always exact: it says nothing about recognition errors or real voices.
+- The fake provider's answers are templates. Nothing here measures whether an answer is correct or useful, or how a real model reacts to the prompts. First-token time is the fake's configured 400 ms.
+- There are no glasses. A write is "visible" when the fake bridge accepted it; Bluetooth latency, the real font and wrapping, and gestures on hardware are not covered. `?writeMs=` only delays each write.
+- The copilot is the fake's keyword analysis, so suggested questions are canned.
+
+## 5. Talk scenario: a podcast you listen to (no key, no network)
+
+`talk-being-present` models a session where the wearer is not in a conversation at all: a podcast host talks for about three and a half minutes about being present, meditation, sensory awareness and thinking less. The lines are original, written in that spirit; they are not taken from a real broadcast. It uses the per-line format of the interview scripts (`expect`, `case`) and runs on the same rig (`tests/interview-rig.ts`, `tests/interview-harness.ts`, `tests/fake-openai.ts`).
+
+| case | Line | Expected |
+|---|---|---|
+| `wearer-turn` | "Yeah.", "And", "Yeah" | not a question; each one starts the other side's floor again |
+| `self-answered` | "So what does that mean? It means…" | not answered: the speaker answers it in the same line (on-device filter) |
+| `audience-question` | "You might be wondering whether…" | not answered (on-device filter) |
+| `rhetorical-guarded` | "Is there anything we can do in this moment?", "So why do we keep leaving the present?" | detected as questions, listed on the phone, not answered: the other side has held the floor for 60 s (monologue guard) |
+| `garbled`, `cut-off` | Wrong words, a repeated word, a sentence that stops | no answer, and no output about the transcript |
+| `mixed-language` | 当下, 지금 여기, 只管打坐, 그냥 앉아 있는 거예요 inside English sentences | no answer |
+
+The script's `expectations` block is different from the other scripts: `sayLines` (the suggestions are lines to say), `unanswered` (the two guarded questions) and `forbiddenLabels` ("Strong answer", "Probe:", "Flag:").
+
+```bash
+cd apps/g2-plugin && npx vitest run tests/v16-talk-scenario.test.ts
+```
+
+What the test asserts:
+
+- With tagged roles (`self` / `other`): every line is heard with its speaker, no answer request reaches the provider, and the two guarded questions are detected but not answered. The script test also checks, from the script's own pauses, that each guarded question comes at least 60 s into the host's floor and that the on-device detector finds no question in any other line, so it is the guard that is tested and not the filter.
+- The phone gets at most three suggestions, all of kind `say`, and the Q&A tab heads them "Say next".
+- With the wearer's three turns left out (every line tagged `other`, the wearer only listens): still no answer request. The guard does not need a turn from the wearer.
+- Without speaker tags (every line `unknown`) the same two questions are answered once each. The guard needs tagged roles, and a turn of unknown role between the host's turns starts the host's floor again.
+- The copilot request and every answer request carry the speech-recognition rule (`SPEECH_RECOGNITION_RULE`).
+- A manual tap ("last few sentences") after the talk sends the "say next" request (`lineRequest("local")`) with no answer-key instruction, and the phone feed labels the reply "Helix · say next". The same holds for a manual tap in Interviewer mode, where the wearer's own spoken question still gets its answer key.
+- No provider output, event, feed item, suggestion or glasses text of the run contains "Strong answer", "Probe:" or "Flag:".
+
+In the app, pick the script under Rehearsal with Meeting mode selected. In-app rehearsal does not switch the mode, and it plays in real time: the guard counts 60 s of wall clock, so at speed 2 or 4 the guarded questions arrive before the guard applies and are answered. The same is true of `scripts/live-rehearsal.mjs --script talk-being-present --speed 1`.
+
+### What the talk scenario does and does not prove
+
+It proves plumbing: which lines lead to an answer request, which kind of suggestion reaches the phone, what the requests say, and that the interviewer answer-key format is not asked for outside its place.
+
+It does not prove:
+
+- The quality of a real model's lines. The fake provider's suggestion is a canned sentence ("What is the next concrete step and who owns it?") and its answer a template. Whether a real model offers a line worth saying about presence, stays quiet about the transcript, or follows Chinese and Korean speech is only seen in a billed live run with your key.
+- That a real model obeys the speech-recognition rule. The test shows the rule is in the request, not that the reply follows it. The fake never writes "transcript", "cuts off" or "clarify", so their absence from its output says nothing.
+- Speech recognition. The garbled and mixed-language lines are typed in; no audio is recognised. The spoken-language list in Setup → Speech recognition (v0.16.1; the "Mixed languages" switch before that) is not exercised by this script.
+- Speaker tags on the glasses. The run tags every line; whether a real G2 session tags the podcast as `other` and the wearer as `self` is a device check. Untagged, the guard does not apply and the questions are answered.
+- The glasses pop-up layout for a line to say.
+- Phrasing the on-device detector gets wrong. While writing the script, three statements were answered as questions within a minute of a wearer turn: "Today I want to stay with one simple idea, which is being present, and what it takes…", "When attention rests in the senses, the stream of thinking slows down on its own." and "Do only that, and see what changes." So was "You might be wondering, is this just zoning out?" (the comma splits off the question). The script was reworded around them; the detector was not changed.
 
 ## What is and is not verified
 

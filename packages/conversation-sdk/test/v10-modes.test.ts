@@ -35,14 +35,14 @@ function harness(live: { mode?: ConversationMode; answerQuestions?: boolean } = 
 describe("v0.10 mode profiles", () => {
   it("covers every protocol mode; the picker lists the user modes with short glasses tags", () => {
     for (const mode of CONVERSATION_MODES) expect(MODE_PROFILES[mode].id).toBe(mode);
-    expect(PICKER_MODES).toEqual(["general", "technical", "interviewer", "partner", "negotiation", "learning", "social", "passive", "notes"]);
+    expect(PICKER_MODES).toEqual(["general", "technical", "interviewer", "interviewee", "partner", "negotiation", "learning", "social", "passive", "notes"]);
     for (const mode of PICKER_MODES) {
       const profile = MODE_PROFILES[mode];
       expect(profile.picker).toBe(true);
       expect(profile.short.length).toBeLessThanOrEqual(6);
       expect(profile.askLabel.length).toBeLessThanOrEqual(9);
     }
-    expect(MODE_PROFILES.interviewee.picker).toBe(false);
+    expect(MODE_PROFILES["office-discussion"].picker).toBe(false);
     expect(modeProfile("nonsense").id).toBe("general");
     expect(modeProfile(undefined).id).toBe("general");
   });
@@ -59,14 +59,15 @@ describe("v0.10 mode profiles", () => {
   });
   it("copilot instructions follow the mode: default meeting text, interviewer probes, partner check-ins", () => {
     const meeting = copilotInstructions({ ...DEFAULT_COPILOT_SETTINGS });
-    expect(meeting).toContain("useful questions the WEARER could ask the other party next");
+    // v0.16: Meeting, Learning, Social and Partner suggest lines to say.
+    expect(meeting).toContain("at most 3 lines the WEARER can say next");
     expect(meeting).not.toContain("Conversation mode:");
     const interviewer = copilotInstructions({ ...DEFAULT_COPILOT_SETTINGS, mode: "interviewer" });
     expect(interviewer).toContain("follow-up probes the INTERVIEWER");
     expect(interviewer).toContain("candidate evidence");
     expect(interviewer).toMatch(/Never infer or mention protected characteristics/u);
     const partner = copilotInstructions({ ...DEFAULT_COPILOT_SETTINGS, mode: "partner" });
-    expect(partner).toContain("gentle things the WEARER could say next");
+    expect(partner).toContain("the lines are warm, plain and honest");
     expect(partner).toContain("never suggest manipulative or dishonest lines");
     expect(copilotInstructions({ ...DEFAULT_COPILOT_SETTINGS, mode: "learning" })).toContain("At most 5; an empty list is fine");
   });

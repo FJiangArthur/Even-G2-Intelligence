@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { CHAT_PROVIDER_IDS, DEFAULT_COPILOT_SETTINGS, PROVIDER_CREDENTIAL_NAMES, providerOrigins } from "@helix/conversation-sdk";
+import { CHAT_PROVIDER_IDS, DEFAULT_COPILOT_SETTINGS, PROVIDER_CREDENTIAL_NAMES, audioTapOrigins, providerOrigins } from "@helix/conversation-sdk";
 import {
   ANSWER_PROVIDERS,
   DEFAULT_CONFIG,
@@ -40,7 +40,7 @@ describe("answer length setting", () => {
     await expect(loadPersistedConfig(store)).resolves.toMatchObject({ answerLength: "detailed", newsSearch: true });
   });
   it("reaches the copilot lane only when it is not standard", () => {
-    expect(copilotSettingsFromConfig({ ...DEFAULT_CONFIG, answerLength: "brief" })).toEqual({ ...DEFAULT_COPILOT_SETTINGS, mode: "general", newsSearch: true, answerLength: "brief" });
+    expect(copilotSettingsFromConfig({ ...DEFAULT_CONFIG, answerLength: "brief" })).toEqual({ ...DEFAULT_COPILOT_SETTINGS, mode: "general", newsSearch: true, answerLength: "brief", cues: true, cueModel: DEFAULT_CONFIG.cueModel });
     expect(copilotSettingsFromConfig({ ...DEFAULT_CONFIG, answerLength: "standard" })).not.toHaveProperty("answerLength");
   });
   it("is offered in Setup with Standard preselected", () => {
@@ -81,7 +81,11 @@ describe("direct answer providers", () => {
     const whitelist = manifest.permissions.find(item => item.name === "network")!.whitelist!;
     for (const origin of providerOrigins()) expect(whitelist).toContain(origin);
     expect(whitelist).toEqual(expect.arrayContaining(["https://api.deepseek.com", "https://dashscope.aliyuncs.com", "https://dashscope-intl.aliyuncs.com", "https://open.bigmodel.cn", "https://api.z.ai", "https://api.moonshot.ai"]));
-    expect(whitelist.every(origin => /^(?:https|wss):\/\/[a-z0-9.-]+$/u.test(origin))).toBe(true);
+    // v0.17: the only unencrypted entries are the fixed local addresses of the Mac audio tap (pinned in
+    // mac-tap.test.ts against audioTapOrigins()); every other origin is still a bare https / wss host.
+    const tap = new Set(audioTapOrigins());
+    expect(whitelist.filter(origin => !tap.has(origin)).every(origin => /^(?:https|wss):\/\/[a-z0-9.-]+$/u.test(origin))).toBe(true);
+    expect(whitelist.filter(origin => origin.startsWith("ws:") || origin.startsWith("http:")).sort()).toEqual([...tap].sort());
   });
   it("has a key field per provider and lists them in the Answer provider picker", () => {
     const markup = companionMarkup();

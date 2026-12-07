@@ -124,6 +124,16 @@ export interface CopilotSuggestion {
   readonly question: string;
   readonly why: string;
   readonly createdAt: string;
+  /** Set once the wearer (or, in Candidate mode, the other side) has said this question aloud. */
+  readonly askedAt?: string;
+  /**
+   * Candidate mode only. "they-ask" = a question the interviewer is likely to ask next (panel heading
+   * "They may ask"); "ask-them" = a question the wearer could ask ("Ask them"). Absent = ask-them.
+   * "say" (v0.16) = a line the wearer can read aloud word for word: a question, a comparison, a
+   * counterpoint or a link to a named idea. `question` holds the line. Hosts show it bare, with no
+   * heading, and a tap marks it said instead of asking Helix about it.
+   */
+  readonly kind?: "they-ask" | "ask-them" | "say";
 }
 
 /**
@@ -189,6 +199,51 @@ export interface CopilotPerson {
   readonly lastSeen: string;
 }
 
+/**
+ * v0.17 live cue: one finished, self-contained insight about something that was just said.
+ * A cue brings a fact to bear on the speech (a correction, a calculation, sourced evidence, a
+ * precondition, a definition) and never gives advice or asks the wearer anything.
+ * Types, highest display priority first:
+ *  correct    = a spoken fact or number is wrong; body names the wrong and the right value.
+ *  math       = arithmetic on spoken numbers (totals, multiples, dates from lead times).
+ *  counter    = sourced evidence that undercuts or qualifies a claim.
+ *  answer     = the factual answer to a question a participant asked aloud and nobody answered.
+ *  background = facts about an entity, product, part or event that was just named.
+ *  caveat     = a precondition, limit or pitfall of a plan or technical claim that was just stated.
+ *  support    = sourced evidence that backs or quantifies a claim.
+ *  define     = jargon or an acronym the argument depends on.
+ */
+export type CueType = "correct" | "math" | "counter" | "answer" | "background" | "caveat" | "support" | "define";
+/** Display order: when several cues compete for the glasses, the lower index wins. */
+export const CUE_TYPES: readonly CueType[] = Object.freeze(["correct", "math", "counter", "answer", "background", "caveat", "support", "define"]);
+/** Higher = more worth the wearer's attention (correct = 8 ... define = 1). */
+export function cuePriority(type: CueType): number { const index = CUE_TYPES.indexOf(type); return index < 0 ? 0 : CUE_TYPES.length - index; }
+
+export interface CopilotCue {
+  readonly id: string;
+  readonly type: CueType;
+  /** The finding itself, not a topic: "$2T vs $81B run rate ≈ 25×". No trailing period. */
+  readonly title: string;
+  /** One or two sentences: fact with its named source, then how it relates to what was said. */
+  readonly body: string;
+  /** Words from the conversation that triggered the cue, verbatim. */
+  readonly trigger: string;
+  /** The final transcript line the trigger was spoken in. */
+  readonly transcriptId?: string;
+  readonly speaker?: string;
+  /** Epoch ms at which the trigger line reached the copilot. Hosts age cues from this, not from arrival. */
+  readonly spokenAt: number;
+  readonly createdAt: string;
+  /** spokenAt -> cue emitted. */
+  readonly latencyMs: number;
+  /** web = written from live search results (sources set); model = model knowledge or arithmetic only. */
+  readonly grounded: "web" | "model";
+  readonly sources: readonly Citation[];
+  readonly priority: number;
+  readonly model: string;
+  readonly promptVersion: string;
+}
+
 export interface CopilotSettings {
   readonly summarize: boolean;
   readonly concepts: boolean;
@@ -209,6 +264,10 @@ export interface CopilotSettings {
   readonly answerLength?: AnswerLength;
   /** Bias web checks to recent news and ask for dated sources (absent = off, the pre-setting behaviour). */
   readonly newsSearch?: boolean;
+  /** v0.17 live cues (absent = off, so stored configs and direct SDK users keep the old behaviour). */
+  readonly cues?: boolean;
+  /** Model that writes web-grounded cues (absent = copilotModel). */
+  readonly cueModel?: string;
 }
 
 export const DEFAULT_COPILOT_SETTINGS: CopilotSettings = Object.freeze({
@@ -222,7 +281,7 @@ export interface CopilotCallbacks {
   readonly onSummary?: (summary: CopilotSummary) => void;
   readonly onConcept?: (concept: CopilotConcept) => void;
   readonly onConflict?: (conflict: CopilotConflict) => void;
-  /** Replaces the whole suggestion list (bounded to 5, newest relevance first). */
+  /** Replaces the whole suggestion list (bounded to 5, open ones first, then those just asked). May be empty: suggestions expire and are cleared on a mode change. */
   readonly onSuggestions?: (items: readonly CopilotSuggestion[]) => void;
   /** Called with pending first, then done/failed for the same id. */
   readonly onAsk?: (ask: CopilotAsk) => void;
@@ -231,6 +290,8 @@ export interface CopilotCallbacks {
   readonly onClaim?: (claim: CopilotClaim) => void;
   /** v0.8: people, upserted by normalized name (mentions/lastSeen/context update). */
   readonly onPerson?: (person: CopilotPerson) => void;
+  /** v0.17: a finished live cue. Called once per cue; never with a pending or failed state. */
+  readonly onCue?: (cue: CopilotCue) => void;
   /**
    * Notes mode: the session notebook the copilot keeps current (to-do operations and running notes).
    * Used only while the mode preset `noteTaking` is on; changes are reported by the notebook itself.

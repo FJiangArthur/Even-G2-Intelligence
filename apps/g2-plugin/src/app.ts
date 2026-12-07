@@ -17,7 +17,7 @@ import { CompanionUi } from "./ui";
 import { RESUME_PROMPT } from "./controller";
 import { REHEARSAL_SCRIPTS } from "./rehearsal";
 import { countDiagnostic, recordDiagnostic, watchLifecycle } from "./diagnostics";
-import { AudioInputSource } from "@evenrealities/even_hub_sdk";
+import { loadTapCode, loadTapSettings, micSourceFrom, persistTapCode, saveTapSettings } from "./mac-tap";
 import { installMicProbe, setSdkAudioLogQuiet } from "./mic-probe";
 
 
@@ -37,7 +37,7 @@ export const GLASSES_IMAGES_KEY = "helix.glasses.images.v1";
 export const GLASSES_WRITE_GAP_KEY = "helix.glasses.write-gap.v1";
 /** Glasses display: "ambient" (default; blank until an answer or cue pops up) or "always-on". Stored through the Even bridge. */
 export const GLASSES_DISPLAY_KEY = "helix.glasses.display.v1";
-/** Microphone: "glasses" (default) or "phone" (AudioInputSource.Phone; untested on hardware). Stored through the Even bridge. */
+/** Audio source: "glasses" (default), "phone" (AudioInputSource.Phone) or "mac-tap" (v0.17; both untested on hardware). Stored through the Even bridge. */
 export const MIC_SOURCE_KEY = "helix.mic.source.v1";
 /** "on" = let the Even SDK console.log every audio frame again (default: skipped, see mic-probe.ts). Stored through the Even bridge. */
 export const SDK_AUDIO_LOG_KEY = "helix.mic.sdk-log.v1";
@@ -55,10 +55,14 @@ export async function bootstrap(root: HTMLElement, bridge: G2BridgePort & { rebu
   // v0.11.2: Setup → Diagnostics switch for a text-only glasses display (saved on this phone).
   const pixelArt = await Promise.race([bridge.getLocalStorage(GLASSES_IMAGES_KEY).catch(() => ""), new Promise<string>(done => setTimeout(() => done(""), 1500))]) !== "off";
   const display = resolveGlassesDisplay(await Promise.race([bridge.getLocalStorage(GLASSES_DISPLAY_KEY).catch(() => ""), new Promise<string>(done => setTimeout(() => done(""), 1500))]));
+  let saidLine: (id: string) => void = () => undefined;
   const renderer = resolveGlassesLayout(new URLSearchParams(options.search ?? location.search).get("glasses")) === "hud"
-    ? new GlassesHud(bridge, { onError: onGlassesError, images: pixelArt, writeGapMs: writeGap, display, answerLength: config.answerLength })
+    ? new GlassesHud(bridge, { onError: onGlassesError, images: pixelArt, writeGapMs: writeGap, display, answerLength: config.answerLength,
+      // v0.16: a line marked said on the glasses is marked on the phone and in the copilot too.
+      onSaid: line => { if (line.id) saidLine(line.id); } })
     : new GlassesRenderer(bridge, { debounceMs: 120, onError: onGlassesError });
   const controller = new G2ConversationController(bridge, renderer, presentation, ...(options.transportFactory ? [options.transportFactory] as const : []));
+  saidLine = id => controller.markLineSaid(id);
   // Battery: batch live-session history saves (one shard + one index write per ~3 s, flushed on hide/stop).
   controller.liveHistoryWriteDelayMs = LIVE_HISTORY_WRITE_DELAY_MS;
   // Heat / lock screen: accept microphone audio only at its real-time rate (a backlog queued while the
@@ -69,8 +73,13 @@ export async function bootstrap(root: HTMLElement, bridge: G2BridgePort & { rebu
   installMicProbe();
   const [savedMic, savedSdkLog] = await Promise.race([Promise.all([bridge.getLocalStorage(MIC_SOURCE_KEY).catch(() => ""), bridge.getLocalStorage(SDK_AUDIO_LOG_KEY).catch(() => "")]),
     new Promise<[string, string]>(done => setTimeout(() => done(["", ""]), 1500))]);
-  const micSource = savedMic === AudioInputSource.Phone ? AudioInputSource.Phone : AudioInputSource.Glasses;
+  const micSource = micSourceFrom(savedMic);
   controller.micSource = micSource;
+  // v0.17 Mac audio tap: connection mode and last endpoint (addresses, always saved); the pairing code only with its opt-in.
+  const [tapStored, tapCode] = await Promise.race([Promise.all([loadTapSettings(bridge), loadTapCode(bridge)]),
+    new Promise<[Awaited<ReturnType<typeof loadTapSettings>>, Awaited<ReturnType<typeof loadTapCode>>]>(done => setTimeout(() => done([{ mode: "auto" }, { code: "", saveCodeOnPhone: false }]), 1500))]);
+  let tapEndpoint = tapStored.endpoint, tapMode = tapStored.mode;
+  controller.setTapSettings({ code: tapCode.code, mode: tapMode, ...(tapEndpoint ? { endpoint: tapEndpoint } : {}) });
   setSdkAudioLogQuiet(savedSdkLog !== "on");
   const ui = new CompanionUi(root, config, providerCredentials, {
     rehearsalScripts: REHEARSAL_SCRIPTS.map(script => ({ id: script.id, title: script.title })),
@@ -110,11 +119,15 @@ export async function bootstrap(root: HTMLElement, bridge: G2BridgePort & { rebu
   if (micSelect) {
     micSelect.value = micSource;
     micSelect.addEventListener("change", () => {
-      const next = micSelect.value === AudioInputSource.Phone ? AudioInputSource.Phone : AudioInputSource.Glasses;
-      void controller.setMicSource(next).catch(error => presentation.setStatus("failed", error instanceof Error ? error.message : String(error)));
+      const next = micSourceFrom(micSelect.value);
+      // A source that does not start (no pairing code yet, microphone refused) leaves Helix paused, not failed.
+      void controller.setMicSource(next).catch(error => presentation.notice("mic-source", "Audio source", error instanceof Error ? error.message : String(error)));
       void bridge.setLocalStorage(MIC_SOURCE_KEY, next).catch(() => false);
     });
   }
+  ui.writeTapForm({ code: tapCode.code, mode: tapMode, saveCodeOnPhone: tapCode.saveCodeOnPhone });
+  const unsubscribeTap = controller.subscribeTap(view => ui.setTapView(view));
+  const unsubscribeTapEndpoint = controller.subscribeTapEndpoint(url => { tapEndpoint = url; void saveTapSettings(bridge, { mode: tapMode, endpoint: url }); });
   const sdkLogToggle = root.querySelector<HTMLInputElement>("#sdk-audio-log");
   if (sdkLogToggle) {
     sdkLogToggle.checked = savedSdkLog === "on";
@@ -130,6 +143,7 @@ export async function bootstrap(root: HTMLElement, bridge: G2BridgePort & { rebu
   let lastDevice = "";
   const stopDevice = (bridge as { onDeviceStatusChanged?: (callback: (status: { connectType?: string; isWearing?: boolean; isInCase?: boolean; batteryLevel?: number }) => void) => () => void })
     .onDeviceStatusChanged?.(status => {
+      controller.setGlassesLink(status); // re-opens the glasses microphone when the link comes back while listening
       const text = `${status.connectType ?? "?"}${status.isWearing === undefined ? "" : status.isWearing ? " · worn" : " · not worn"}${status.isInCase ? " · in case" : ""}`;
       if (text === lastDevice) return;
       lastDevice = text;
@@ -171,10 +185,24 @@ export async function bootstrap(root: HTMLElement, bridge: G2BridgePort & { rebu
     onDisconnect: () => controller.disconnect(),
     onAsk: (question) => controller.ask(question),
     onAskLocal: () => controller.askContext("local"),
+    onSayLine: id => controller.markLineSaid(id),
     onAskGlobal: () => controller.askContext("global"),
     onShortcut: id => controller.runShortcut(id),
     onAutoExplainTerms: enabled => controller.setAutoExplainTermsEnabled(enabled),
-    onClearProviderKeys: () => clearPersistedProviderCredentials(bridge),
+    onClearProviderKeys: async () => {
+      // The pairing code is a secret stored the same way: one button forgets both.
+      const [keys, code] = await Promise.all([clearPersistedProviderCredentials(bridge), persistTapCode(bridge, "", false)]);
+      if (code.ok) ui.clearTapCodeSaving();
+      return keys.ok && !code.ok ? code : keys;
+    },
+    onTapSettings: async tap => {
+      tapMode = tap.mode;
+      controller.setTapSettings({ code: tap.code, mode: tap.mode, ...(tapEndpoint ? { endpoint: tapEndpoint } : {}) });
+      void saveTapSettings(bridge, { mode: tap.mode, ...(tapEndpoint ? { endpoint: tapEndpoint } : {}) });
+      const saved = await persistTapCode(bridge, tap.code, tap.saveCodeOnPhone);
+      return saved.ok ? undefined : saved;
+    },
+    onTapReconnect: () => controller.retryTap(),
     onSettingsChange: form => {
       // Answer length also sizes the ambient cue pop-ups on the glasses.
       (renderer as { setAnswerLength?: (length: string | undefined) => void }).setAnswerLength?.(form.answerLength);
@@ -240,7 +268,9 @@ export async function bootstrap(root: HTMLElement, bridge: G2BridgePort & { rebu
   const stopWatching = watchLifecycle({
     describe: () => `${lastStatus || "starting"} ${Math.round((Date.now() - statusSince) / 60_000)}m · dom ${document.getElementsByTagName("*").length}`,
     onResume: reason => { void controller.resumeFromBackground(reason); },
-    onHide: () => {
+    onHide: reason => {
+      // Frozen or leaving (not merely hidden: a locked phone keeps listening): the Mac stops capturing now, not after its 10 s timeout.
+      if (reason !== "hidden") controller.suspendTapForPage(reason);
       const flush = (controller as { flushHistory?: () => Promise<void> }).flushHistory;
       if (flush) void flush.call(controller).catch(error => recordDiagnostic("history-flush-failed", error instanceof Error ? error.message : String(error)));
     },
@@ -253,17 +283,32 @@ export async function bootstrap(root: HTMLElement, bridge: G2BridgePort & { rebu
   const precheck = () => { if (keyInput?.value.trim()) void controller.checkModelAccess(keyInput.value).catch(() => undefined); };
   precheck();
 
-  window.addEventListener("beforeunload", () => {
+  installPageTeardown(window, () => {
     stopWatching();
     try { stopDevice?.(); } catch { /* optional */ }
-    unsubscribeResume();
+    unsubscribeResume(); unsubscribeTap(); unsubscribeTapEndpoint();
     ui.clearToken();
     ui.clearProviderKeys();
     unsubscribeUi();
     ui.dispose();
     void controller.dispose();
-  }, { once: true });
+  });
   return { controller, presentation, ui, renderer };
+}
+
+/**
+ * Runs `teardown` once when the page goes away. iOS WebKit does not reliably deliver `beforeunload` when
+ * the host closes or replaces the web view; `pagehide` is the documented event. A page kept in the
+ * back/forward cache (`persisted`) may return, so it is left running.
+ */
+export function installPageTeardown(
+  target: { addEventListener(type: string, listener: (event: { persisted?: boolean }) => void): void },
+  teardown: () => void,
+): void {
+  let done = false;
+  const run = (): void => { if (done) return; done = true; teardown(); };
+  target.addEventListener("beforeunload", run);
+  target.addEventListener("pagehide", event => { if (!event.persisted) run(); });
 }
 
 /**

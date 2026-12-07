@@ -1,5 +1,5 @@
-import type { KnowledgeSource } from "./copilot-types.js";
-import { CJK_CHAR, RetrievalCancelled, RetrievalIndex, bounded, normalize, retrievalClock, runNow, runSliced, terms, yieldToHost, type RetrievalOptions, type RetrievalTiming } from "./history-retrieval.js";
+import { CUE_TYPES, type Citation, type CopilotCue, type CueType, type KnowledgeSource } from "./copilot-types.js";
+import { CJK_CHAR, RetrievalCancelled, RetrievalIndex, bounded, knowledgeEntrySession, normalize, retrievalClock, runNow, runSliced, terms, yieldToHost, type RetrievalOptions, type RetrievalTiming } from "./history-retrieval.js";
 import { MAX_SESSION_NOTES, MAX_TODOS, cleanSessionNotes, cleanTodos, sameTodoText, type SessionNote, type TodoItem } from "./todo-list.js";
 
 /** Storage is provided by the phone host; no network or provider credentials are involved. */
@@ -50,9 +50,58 @@ export interface PersonAggregate {
 export interface SourceStats { sessions: number; entries: number; lastUpdated?: string }
 export type KnowledgeStats = Record<KnowledgeSource, SourceStats>;
 export interface HistoryEntry {
-  id: string; sessionId: string; kind: "transcript" | "question" | "answer" | "fact-check";
+  /** "cue" (v0.17): a live cue that was delivered in the session; see cueHistoryEntry. */
+  id: string; sessionId: string; kind: "transcript" | "question" | "answer" | "fact-check" | "cue";
   text: string; occurredAt: string; speaker?: string; metadata?: Record<string, string>;
   sources?: { url: string; title: string }[];
+}
+/** A live cue as History shows it, read back from a kind "cue" entry. Absent fields were not stored (e.g. a cue imported from a note). */
+export interface SavedCue {
+  readonly type?: CueType; readonly title: string; readonly body: string;
+  /** The spoken words that triggered it, and who said them. */
+  readonly trigger?: string; readonly speaker?: string;
+  readonly grounded?: "web" | "model"; readonly model?: string; readonly promptVersion?: string;
+  /** ISO time the trigger was spoken, and spoken -> shown in ms. */
+  readonly spokenAt?: string; readonly latencyMs?: number;
+  readonly transcriptId?: string;
+  readonly sources: readonly { readonly url: string; readonly title: string }[];
+}
+const cueLine = (value: string, max: number) => value.replace(/[\u0000-\u001f\u007f]+/gu, " ").replace(/\s+/g, " ").trim().slice(0, max).trim();
+/**
+ * v0.17: the history entry of a delivered live cue. text = "title\nbody" (like a fact check's
+ * "claim\nsummary"); type, trigger, speaker, grounding, model, prompt version, spoken time and latency
+ * are provenance metadata; web sources are the entry's sources. Bounded: at most ~2 KB per cue.
+ */
+export function cueHistoryEntry(sessionId: string, cue: CopilotCue, occurredAt: string = cue.createdAt): HistoryEntry {
+  const title = cueLine(cue.title, 200), body = cueLine(cue.body ?? "", 600), trigger = cueLine(cue.trigger ?? "", 400), speaker = cueLine(cue.speaker ?? "", 40);
+  const spoken = Number.isFinite(cue.spokenAt) ? new Date(cue.spokenAt) : undefined;
+  const metadata: Record<string, string> = { cueType: cue.type, grounded: cue.grounded === "web" ? "web" : "model" };
+  if (trigger) metadata.trigger = trigger;
+  if (speaker) metadata.triggerSpeaker = speaker;
+  if (cue.model) metadata.model = cueLine(cue.model, 100);
+  if (cue.promptVersion) metadata.promptVersion = cueLine(cue.promptVersion, 100);
+  if (spoken && !Number.isNaN(spoken.getTime())) metadata.spokenAt = spoken.toISOString();
+  if (Number.isFinite(cue.latencyMs)) metadata.latencyMs = String(Math.max(0, Math.round(cue.latencyMs)));
+  if (cue.transcriptId) metadata.transcriptId = cueLine(cue.transcriptId, 100);
+  const sources = (cue.sources ?? []).slice(0, 5).flatMap((source: Citation) => safeUrl(source.url) ? [{ url: source.url, title: cueLine(source.title ?? "", 200) }] : []);
+  return { id: `${sessionId}:cue:${cue.id}`, sessionId, kind: "cue", text: body ? `${title}\n${body}` : title, occurredAt, speaker: "Helix", metadata, ...(sources.length ? { sources } : {}) };
+}
+/** Reads a kind "cue" entry back. Undefined for any other entry. */
+export function savedCue(entry: HistoryEntry): SavedCue | undefined {
+  if (entry.kind !== "cue") return undefined;
+  const [title = "", ...rest] = entry.text.split("\n"), meta = entry.metadata ?? {};
+  const latency = Number(meta.latencyMs);
+  return {
+    ...((CUE_TYPES as readonly string[]).includes(meta.cueType ?? "") ? { type: meta.cueType as CueType } : {}),
+    title: title.trim(), body: rest.join(" ").replace(/\s+/g, " ").trim(),
+    ...(meta.trigger ? { trigger: meta.trigger } : {}), ...(meta.triggerSpeaker ? { speaker: meta.triggerSpeaker } : {}),
+    ...(meta.grounded === "web" || meta.grounded === "model" ? { grounded: meta.grounded } : {}),
+    ...(meta.model ? { model: meta.model } : {}), ...(meta.promptVersion ? { promptVersion: meta.promptVersion } : {}),
+    ...(meta.spokenAt && Number.isFinite(Date.parse(meta.spokenAt)) ? { spokenAt: meta.spokenAt } : {}),
+    ...(meta.latencyMs !== undefined && Number.isFinite(latency) && latency >= 0 ? { latencyMs: latency } : {}),
+    ...(meta.transcriptId ? { transcriptId: meta.transcriptId } : {}),
+    sources: (entry.sources ?? []).map(source => ({ url: source.url, title: source.title })),
+  };
 }
 export interface RetrievedMemory { entry: HistoryEntry; session: HistorySession; score: number }
 /**
@@ -93,25 +142,67 @@ export interface LocalHistoryOptions {
   retrievalSliceMs?: number;
   /** How they yield (default yieldToHost: one macrotask). For tests. */
   retrievalYield?: () => Promise<void>;
+  /**
+   * v0.15: longest wait for one storage reply (default 90 s). A reply that has not arrived by then is
+   * treated as lost: the read or save fails like any other storage error, so the queue behind it moves
+   * on. Keep it well above the latest reply a busy host produces; smaller values are for tests.
+   */
+  storageTimeoutMs?: number;
 }
 interface ShardMeta { bytes: number; entries: number; chunks?: number }
 /** What is stored for one session: its chunks' entry references and byte sizes (unchanged chunks are not rewritten). */
 interface ChunkLayout { readonly refs: readonly (readonly HistoryEntry[])[]; readonly bytes: readonly number[] }
 /** shards: { bytes, entries[, chunks] } per session (an unreadable shard keeps its stored meta as is). */
 interface V2Index { version: 2; sessions: HistorySession[]; shards: Record<string, ShardMeta | unknown>; legacyV1?: true }
-const MAX_BYTES = 5 * 1024 * 1024;
+/**
+ * v0.16 storage budgets. The caps are our own (the Even bridge documents no size limit; it only advises
+ * splitting large content over several keys, which the shards do). Live Helix sessions keep the 5 MiB
+ * they always had. Imported sources (Omi, Obsidian notes and PDFs: every session whose source is not
+ * "helix") get a second 5 MiB of their own, so an archive saved by an earlier version always fits both
+ * budgets, and a full import budget never fails a live save. Each budget counts its sessions' shards
+ * plus their share of the index.
+ */
+export const LIVE_HISTORY_MAX_BYTES = 5 * 1024 * 1024;
+export const IMPORT_HISTORY_MAX_BYTES = 5 * 1024 * 1024;
+const MAX_BYTES = LIVE_HISTORY_MAX_BYTES;
 const MAX_WRITE_DELAY_MS = 60_000;
 /** Bridge round trips in flight at once (load, migration, multi-shard saves). */
 const IO_CONCURRENCY = 8;
 /** After a failed v1 -> v2 migration retry, later saves keep writing v1 for this long before retrying. */
 const MIGRATION_RETRY_MS = 60_000;
+/** v0.15: default wait for one storage reply before it counts as lost (late replies of a busy host must still fit). */
+const STORAGE_TIMEOUT_MS = 90_000;
+/** v0.15: while a live session only adds lines, the index (every session's metadata) is written at most this often. */
+const INDEX_HOLD_MS = 60_000;
+/** v0.15: a deadline timer that fires this much later than set means the page was suspended, not that the reply is lost. */
+const SUSPEND_SLACK_MS = 2_000;
+/** v0.15: a live session's pending lines are saved again after a lost reply: this many attempts in all, this long apart at most. */
+const SAVE_ATTEMPTS = 3;
+const SAVE_RETRY_MS = 10_000;
 const LOAD_FAILED = "Could not load local history from storage.";
 const SAVE_FAILED = "Could not save local history. Storage may be full or unavailable.";
 const TOO_LARGE = "Local history exceeds the 5 MiB storage limit.";
 const TOO_LARGE_SAVE = `${TOO_LARGE} Export or delete sessions before retrying.`;
+/** v0.16: an import did not fit the import budget. Nothing of it was saved and an earlier copy is unchanged. */
+export const IMPORT_STORAGE_FULL = "Imported knowledge is full (5 MiB for Omi, notes and PDFs). Remove imported sessions or import summaries only, then try again.";
+export function isImportStorageFull(error: unknown): boolean { return error instanceof Error && error.message === IMPORT_STORAGE_FULL; }
+/** Bytes a storage budget holds and may hold. */
+export interface StorageBudget { bytes: number; maxBytes: number }
+const importedSession = (session: HistorySession) => session.source !== "helix";
+/** A session's share of the index: its record plus its shard meta. Sessions are replaced, never edited, so the size is kept per object. */
+const indexShares = new WeakMap<HistorySession, number>();
+function indexShare(session: HistorySession): number {
+  let bytes = indexShares.get(session);
+  if (bytes === undefined) { bytes = utf8Length(JSON.stringify(session)) + utf8Length(JSON.stringify(session.id)) + 48; indexShares.set(session, bytes); }
+  return bytes;
+}
 interface Snapshot { version: 1; sessions: HistorySession[]; entries: HistoryEntry[] }
 // Only provenance belongs here. Arbitrary provider payloads, headers and credential fields do not.
-const METADATA_KEYS = new Set(["model", "provider", "endpoint", "promptVersion", "prompt_version", "latencyMs", "latency_ms", "noteId", "origin", "omiConversationId", "omiSegmentId", "speakerId", "startSeconds", "endSeconds", "language", "status", "checkedAt", "section"]);
+const METADATA_KEYS = new Set(["model", "provider", "endpoint", "promptVersion", "prompt_version", "latencyMs", "latency_ms", "noteId", "origin", "omiConversationId", "omiSegmentId", "speakerId", "startSeconds", "endSeconds", "language", "status", "checkedAt", "section", "partial",
+  // v0.17 live cue provenance (kind "cue").
+  "cueType", "trigger", "triggerSpeaker", "grounded", "spokenAt", "transcriptId"]);
+/** Entry kinds this version reads. An archive written before v0.17 simply has no "cue" entries. */
+const ENTRY_KINDS: readonly string[] = ["transcript", "question", "answer", "fact-check", "cue"];
 export const KNOWLEDGE_SOURCES: readonly KnowledgeSource[] = Object.freeze(["helix", "omi", "obsidian"]);
 const KNOWLEDGE_KEYS = ["summary", "keyFacts", "people", "concepts", "tags"] as const;
 const MAX_KNOWLEDGE_ITEMS = 20, MAX_KNOWLEDGE_CHARS = 500;
@@ -165,6 +256,18 @@ function cleanKnowledge(value: Record<string, unknown>): SessionKnowledge {
   return result;
 }
 const NOTEBOOK_KEYS = ["todos", "notes"] as const;
+/**
+ * v0.16: `session` (a fresh import of a note or conversation) plus what its saved copy holds and the
+ * import does not define: a generated summary, key facts, people, concepts, tags, to-dos, notes, the
+ * overview and the recap. The rule upsertSession applies, for a save through replaceSession, which
+ * writes the record exactly as given.
+ */
+export function withSavedAdditions(session: HistorySession, saved: HistorySession | undefined): HistorySession {
+  if (!saved) return session;
+  const result: HistorySession = { ...session };
+  for (const key of [...KNOWLEDGE_KEYS, ...NOTEBOOK_KEYS, ...RECAP_KEYS]) if (result[key] === undefined && saved[key] !== undefined) (result as unknown as Record<string, unknown>)[key] = saved[key];
+  return result;
+}
 /** Validated to-dos and notes present in `value` (invalid items are dropped, not fatal). */
 function cleanNotebook(value: Record<string, unknown>): SessionNotebookData {
   const result: SessionNotebookData = {};
@@ -208,7 +311,7 @@ function cleanSession(value: unknown): HistorySession {
   return { id: value.id, source: value.source as KnowledgeSource, title: value.title, startedAt: value.startedAt, updatedAt: value.updatedAt, ...cleanKnowledge(value), ...cleanNotebook(value), ...cleanRecap(value) };
 }
 function cleanEntry(value: unknown): HistoryEntry {
-  if (!record(value) || !string(value.id) || !string(value.sessionId) || typeof value.kind !== "string" || !["transcript", "question", "answer", "fact-check"].includes(value.kind) || !string(value.text) || !date(value.occurredAt)) throw invalid();
+  if (!record(value) || !string(value.id) || !string(value.sessionId) || typeof value.kind !== "string" || !ENTRY_KINDS.includes(value.kind) || !string(value.text) || !date(value.occurredAt)) throw invalid();
   const result: HistoryEntry = { id: value.id, sessionId: value.sessionId, kind: value.kind as HistoryEntry["kind"], text: value.text, occurredAt: value.occurredAt };
   if (string(value.speaker)) result.speaker = value.speaker;
   if (record(value.metadata)) {
@@ -233,7 +336,7 @@ function cleanEntry(value: unknown): HistoryEntry {
   return result;
 }
 function decode(raw: string): Snapshot {
-  if (utf8Length(raw) > MAX_BYTES) throw new Error(TOO_LARGE);
+  if (utf8Length(raw) > LIVE_HISTORY_MAX_BYTES + IMPORT_HISTORY_MAX_BYTES) throw new Error(TOO_LARGE);
   let data: unknown; try { data = JSON.parse(raw); } catch { throw invalid(); }
   if (!record(data) || data.version !== 1 || !Array.isArray(data.sessions) || !Array.isArray(data.entries)) throw invalid();
   const sessions = data.sessions.map(cleanSession), entries = data.entries.map(cleanEntry);
@@ -267,6 +370,25 @@ function utf8Length(value: string): number {
     else bytes += 2;
   }
   return bytes;
+}
+class StorageTimeout extends Error {}
+/** A save whose storage reply was lost: what is stored is unknown. */
+class SaveLost extends Error { constructor() { super(SAVE_FAILED); } }
+/**
+ * Settles like `pending`, or rejects with StorageTimeout when no reply came within `ms`. Time the page
+ * spent suspended does not count: a timer that fires overdue (the clock moved on while timers stood
+ * still) can run ahead of a reply that is already queued, so the wait starts again.
+ */
+function within<T>(pending: PromiseLike<T> | T, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout>;
+    const arm = () => {
+      const armed = Date.now();
+      timer = setTimeout(() => { if (Date.now() - armed > ms + SUSPEND_SLACK_MS) arm(); else reject(new StorageTimeout()); }, ms);
+    };
+    arm();
+    Promise.resolve(pending).then(value => { clearTimeout(timer); resolve(value); }, error => { clearTimeout(timer); reject(error); });
+  });
 }
 /** Runs `run` over items with at most `limit` in flight; never rejects. */
 async function settleAll<T, R>(items: readonly T[], limit: number, run: (item: T) => Promise<R>): Promise<PromiseSettledResult<R>[]> {
@@ -353,6 +475,10 @@ interface Batch {
   state: State; owners: ReadonlyMap<string, string | null>; touched: ReadonlySet<string>;
   readonly waiters: { resolve: () => void; reject: (error: unknown) => void }[];
   timer?: ReturnType<typeof setTimeout>;
+  /** v0.15: holds mutations issued while writes were coalesced (a live session's lines). */
+  coalesced?: boolean;
+  /** v0.15: saves of this batch that ended in a lost storage reply. */
+  lost?: number;
 }
 
 /**
@@ -380,6 +506,18 @@ export class LocalHistoryStore {
   private readonly chunkEntries: number;
   /** Last saved index value ("" until v2 exists). */
   private indexRaw = "";
+  // ---- v0.15: index writes held back during a live session ----
+  /** What the stored index holds (sessions by reference, shard metas, byte size), known after an index write of this store. */
+  private indexStored?: { readonly sessions: readonly HistorySession[]; readonly shards: Record<string, unknown>; readonly bytes: number };
+  private indexWrittenAt = 0;
+  /** Shards written since the stored index: its byte and entry counts for them are behind. */
+  private readonly indexBehind = new Set<string>();
+  /** The stored index is behind the cache on updatedAt / shard counts only; flush() writes it. */
+  private indexHeld = false;
+  private forceIndex = false;
+  // ---- end held index ----
+  private rev = 0;
+  private readonly timeoutMs: number;
   /** source: the v1 key still holds the archive (migration pending). cleanup: v2 committed, v1 key still to clear. */
   private legacy: "none" | "source" | "cleanup" = "none";
   private migrationRetryAt = 0;
@@ -399,29 +537,77 @@ export class LocalHistoryStore {
     this.pause = typeof options.retrievalYield === "function" ? options.retrievalYield : yieldToHost;
     this.delay = writeDelay(options.writeDelayMs);
     this.chunkEntries = bounded(options.chunkEntries, HISTORY_CHUNK_ENTRIES, 100_000) || HISTORY_CHUNK_ENTRIES;
+    this.timeoutMs = bounded(options.storageTimeoutMs, STORAGE_TIMEOUT_MS, 600_000) || STORAGE_TIMEOUT_MS;
   }
+  /**
+   * v0.15: changes whenever what reads return may have changed (a load or a saved mutation), and never
+   * otherwise. Callers cache listSessions() (a copy and a sort of every session) against it.
+   */
+  get revision(): number { return this.rev; }
   /** See LocalHistoryOptions.writeDelayMs. Setting 0 saves pending mutations now. */
   get writeDelayMs(): number { return this.delay; }
   set writeDelayMs(value: number) {
     this.delay = writeDelay(value);
-    if (!this.delay && this.batch) void this.flush().catch(() => undefined);
+    if (!this.delay && (this.batch || this.indexHeld)) void this.flush().catch(() => undefined);
   }
   private enqueue(operation: () => Promise<void>): Promise<void> {
     const result = this.queue.then(operation); this.queue = result.catch(() => {}); return result;
   }
   private async get(key: string): Promise<string> {
-    let raw: unknown; try { raw = await this.storage.getLocalStorage(key); } catch { throw new Error(LOAD_FAILED); }
+    let raw: unknown; try { raw = await within(this.storage.getLocalStorage(key), this.timeoutMs); } catch { throw new Error(LOAD_FAILED); }
     if (typeof raw !== "string") throw invalid();
     return raw;
   }
   private async put(key: string, value: string): Promise<void> {
-    let saved: unknown; try { saved = await this.storage.setLocalStorage(key, value); } catch { throw new Error(SAVE_FAILED); }
+    let saved: unknown; try { saved = await within(this.storage.setLocalStorage(key, value), this.timeoutMs); } catch (error) { throw error instanceof StorageTimeout ? new SaveLost() : new Error(SAVE_FAILED); }
     if (saved !== true) throw new Error(SAVE_FAILED);
   }
   private setBytes(id: string, bytes: number | undefined): void {
     this.shardTotal += (bytes ?? 0) - (this.shardBytes.get(id) ?? 0);
     if (bytes === undefined) this.shardBytes.delete(id); else this.shardBytes.set(id, bytes);
   }
+  // ---- v0.16 storage budgets ----
+  /** Bytes of live (Helix) sessions and of imported ones: shards plus index share. */
+  private usageOf(sessions: readonly HistorySession[], bytesOf: (id: string) => number): { live: number; imports: number } {
+    let live = 0, imports = 0;
+    for (const session of sessions) { const bytes = bytesOf(session.id) + indexShare(session); if (importedSession(session)) imports += bytes; else live += bytes; }
+    return { live, imports };
+  }
+  /** Stored size of a session's entries as the chunks would be written (kept per list; lists are replaced, never edited). */
+  private readonly listSizes = new WeakMap<readonly HistoryEntry[], number>();
+  private listBytes(id: string, list: readonly HistoryEntry[] | undefined): number {
+    if (this.corrupt.has(id)) return this.shardBytes.get(id) ?? 0;
+    if (!list?.length) return 0;
+    if (list === this.state.entries.get(id) && this.shardBytes.has(id)) return this.shardBytes.get(id)!;
+    let bytes = this.listSizes.get(list);
+    if (bytes === undefined) {
+      bytes = 0;
+      for (let start = 0; start < list.length; start += this.chunkEntries) bytes += utf8Length(JSON.stringify(list.slice(start, start + this.chunkEntries)));
+      this.listSizes.set(list, bytes);
+    }
+    return bytes;
+  }
+  private importBytes(state: State): number {
+    let bytes = 0;
+    for (const session of state.sessions) if (importedSession(session)) bytes += indexShare(session) + this.listBytes(session.id, state.entries.get(session.id));
+    return bytes;
+  }
+  /**
+   * The import budget is checked here, on the one change that would exceed it, before that change joins
+   * a save: it alone is refused. Live lines saved in the same batch are not affected, and a save never
+   * fails because of imports (writeShards checks the live budget only). Removing imports always works.
+   */
+  private guardImportBudget(before: State, after: State): void {
+    if (before.sessions === after.sessions && before.entries === after.entries) return;
+    const bytes = this.importBytes(after);
+    if (bytes > IMPORT_HISTORY_MAX_BYTES && bytes > this.importBytes(before)) throw new Error(IMPORT_STORAGE_FULL);
+  }
+  /** v0.16: what each budget holds now (saved state). */
+  storageUsage(): { live: StorageBudget; imports: StorageBudget } {
+    const usage = this.usageOf(this.state.sessions, id => this.listBytes(id, this.state.entries.get(id)));
+    return { live: { bytes: usage.live, maxBytes: LIVE_HISTORY_MAX_BYTES }, imports: { bytes: usage.imports, maxBytes: IMPORT_HISTORY_MAX_BYTES } };
+  }
+  // ---- end storage budgets ----
   private async read(): Promise<void> {
     if (this.loaded) return;
     const index = await this.get(HISTORY_INDEX_KEY);
@@ -440,7 +626,7 @@ export class LocalHistoryStore {
         void this.enqueue(() => this.migrate()).catch(() => undefined);
       }
     }
-    this.loaded = true; this.flat = undefined;
+    this.loaded = true; this.flat = undefined; this.rev++;
   }
   private async readIndex(raw: string): Promise<void> {
     let data: unknown; try { data = JSON.parse(raw); } catch { throw invalid(); }
@@ -450,7 +636,11 @@ export class LocalHistoryStore {
     // Sessions recorded as empty have no shard to read (a stale key under their id is ignored).
     const stored = sessions.filter(s => { const meta = own(metas, s.id); return meta !== undefined && !(shardMeta(meta) && meta.entries === 0); });
     const plan = stored.flatMap((s, i) => Array.from({ length: chunkCount(own(metas, s.id)) }, (_, k) => ({ i, key: historyChunkKey(s.id, k) })));
-    const settled = await settleAll(plan, IO_CONCURRENCY, read => this.storage.getLocalStorage(read.key));
+    let lost = false;
+    const settled = await settleAll(plan, IO_CONCURRENCY, read => within(this.storage.getLocalStorage(read.key), this.timeoutMs)
+      .catch(error => { if (error instanceof StorageTimeout) lost = true; throw error; }));
+    // v0.15: a reply that never came says nothing about the shard: fail the load (it can be retried), do not mark it unreadable.
+    if (lost) throw new Error(LOAD_FAILED);
     const values = stored.map(() => [] as (string | undefined)[]);
     plan.forEach((read, j) => { const result = settled[j]!; values[read.i]!.push(result.status === "fulfilled" && typeof result.value === "string" ? result.value : undefined); });
     const entries = new Map<string, HistoryEntry[]>(), owners = new Map<string, string>(), bytes = new Map<string, number>();
@@ -472,8 +662,8 @@ export class LocalHistoryStore {
       for (const entry of kept) owners.set(entry.id, session.id);
       if (kept.length) entries.set(session.id, kept);
     });
-    let total = utf8Length(raw); for (const size of bytes.values()) total += size;
-    if (total > MAX_BYTES) throw new Error(TOO_LARGE);
+    // v0.16: only live sessions can make a load fail. Imports over their budget still load; they only stop further imports.
+    if (this.usageOf(sessions, id => bytes.get(id) ?? 0).live > MAX_BYTES) throw new Error(TOO_LARGE);
     this.state = { sessions, entries };
     for (const [id, owner] of owners) this.owners.set(id, owner);
     for (const [id, size] of bytes) this.setBytes(id, size);
@@ -492,7 +682,15 @@ export class LocalHistoryStore {
   }
   load(): Promise<void> { return this.enqueue(() => this.read()); }
   /** Saves pending (coalesced) mutations now; resolves after every earlier mutation has settled. */
-  flush(): Promise<void> { return this.enqueue(async () => { if (this.batch) await this.persist(this.batch); }); }
+  flush(): Promise<void> {
+    return this.enqueue(async () => {
+      this.forceIndex = true; // v0.15: also brings a held-back index up to date
+      try {
+        if (this.batch) await this.persist(this.batch);
+        if (this.indexHeld) await this.cleanup(await this.writeShards(this.state, []));
+      } finally { this.forceIndex = false; }
+    });
+  }
   /** v0.9: sessions whose stored entries could not be read or validated. They are listed without entries and their shard is kept until deleted. */
   corruptSessionIds(): string[] { return [...this.corrupt.keys()]; }
   private mutate(change: (draft: Draft) => void): Promise<void> {
@@ -503,17 +701,21 @@ export class LocalHistoryStore {
         const draft = new Draft(open?.state.sessions ?? this.state.sessions, open?.state.entries ?? this.state.entries,
           open?.owners ?? new Map(), open?.touched ?? new Set(), this.owners, this.corrupt);
         change(draft);
+        this.guardImportBudget(open?.state ?? this.state, draft);
         const batch: Batch = open ?? { state: this.state, owners: draft.owners, touched: draft.touched, waiters: [] };
         batch.state = { sessions: draft.sessions, entries: draft.entries }; batch.owners = draft.owners; batch.touched = draft.touched;
         batch.waiters.push({ resolve, reject });
         this.batch = batch;
         if (!this.delay) await this.persist(batch);
-        else batch.timer ??= setTimeout(() => {
-          batch.timer = undefined;
-          void this.enqueue(async () => { if (this.batch === batch) await this.persist(batch); }).catch(() => undefined);
-        }, this.delay);
+        else { batch.coalesced = true; this.saveLater(batch, this.delay); }
       }).catch(reject);
     });
+  }
+  private saveLater(batch: Batch, ms: number): void {
+    batch.timer ??= setTimeout(() => {
+      batch.timer = undefined;
+      void this.enqueue(async () => { if (this.batch === batch) await this.persist(batch); }).catch(() => undefined);
+    }, ms);
   }
   /** Saves a batch; its callers settle with the outcome. The cache changes only on success. */
   private async persist(batch: Batch): Promise<void> {
@@ -522,7 +724,16 @@ export class LocalHistoryStore {
     try {
       if (this.legacy === "source") await this.persistLegacy(batch);
       else { const clears = await this.writeShards(batch.state, batch.touched); this.commit(batch); await this.cleanup(clears); }
-    } catch (error) { for (const waiter of batch.waiters) waiter.reject(error); throw error; }
+    } catch (error) {
+      // v0.15: a lost reply (not a refusal) does not drop a live session's pending lines: the batch stays
+      // open, later lines join it, and the next save (a line, flush() or this timer) writes them all.
+      // Whoever asked for this save is told it failed; the lines' writers settle with the retry.
+      if (error instanceof SaveLost && batch.coalesced && !this.batch && (batch.lost = (batch.lost ?? 0) + 1) < SAVE_ATTEMPTS) {
+        this.batch = batch; this.saveLater(batch, Math.min(this.delay || SAVE_RETRY_MS, SAVE_RETRY_MS, this.timeoutMs));
+        throw error;
+      }
+      for (const waiter of batch.waiters) waiter.reject(error); throw error;
+    }
     for (const waiter of batch.waiters) waiter.resolve();
   }
   /** Migration pending: retry it with this save; until it succeeds, save the whole archive to v1 as before v0.9. */
@@ -534,7 +745,8 @@ export class LocalHistoryStore {
       } catch { this.migrationRetryAt = Date.now() + MIGRATION_RETRY_MS; }
     }
     const raw = JSON.stringify({ version: 1, sessions: batch.state.sessions, entries: flatten(batch.state) });
-    if (utf8Length(raw) > MAX_BYTES) throw new Error(TOO_LARGE_SAVE);
+    // One value for both budgets; imports were already held to theirs when they were added.
+    if (utf8Length(raw) > LIVE_HISTORY_MAX_BYTES + IMPORT_HISTORY_MAX_BYTES) throw new Error(TOO_LARGE_SAVE);
     await this.put(LEGACY_HISTORY_KEY, raw);
     this.commit(batch);
   }
@@ -546,10 +758,11 @@ export class LocalHistoryStore {
     const present = new Set(next.sessions.map(s => s.id));
     const writes: { id: string; key: string; raw: string; bytes: number }[] = [], clears = new Map<string, string | undefined>();
     const written = new Map<string, ShardMeta>(), nextLayouts = new Map<string, ChunkLayout>();
-    let total = this.shardTotal;
+    /** Shard bytes after this save, for the shards it changes. */
+    const after = new Map<string, number>();
     for (const id of new Set([...changed, ...this.diverged])) {
       if (this.corrupt.has(id) && present.has(id)) continue;
-      const list = present.has(id) ? next.entries.get(id) ?? NO_ENTRIES : NO_ENTRIES, stored = this.shardBytes.get(id) ?? 0;
+      const list = present.has(id) ? next.entries.get(id) ?? NO_ENTRIES : NO_ENTRIES;
       const layout = this.diverged.has(id) ? undefined : this.layouts.get(id);
       const high = Math.max(1, this.chunkHigh.get(id) ?? 0, layout?.refs.length ?? 0, this.corrupt.has(id) ? chunkCount(this.corrupt.get(id)) : 0);
       if (list.length) {
@@ -565,36 +778,82 @@ export class LocalHistoryStore {
         }
         for (let k = refs.length; k < high; k++) clears.set(historyChunkKey(id, k), undefined); // Shrunk: cleared after the index.
         nextLayouts.set(id, { refs, bytes: sizes });
-        written.set(id, { bytes, entries: list.length, ...(refs.length > 1 ? { chunks: refs.length } : {}) }); total += bytes - stored;
+        written.set(id, { bytes, entries: list.length, ...(refs.length > 1 ? { chunks: refs.length } : {}) }); after.set(id, bytes);
       } else if (this.shardBytes.has(id) || this.diverged.has(id) || this.corrupt.has(id)) {
-        clears.set(historyShardKey(id), id); total -= stored;
+        clears.set(historyShardKey(id), id); after.set(id, 0);
         for (let k = 1; k < high; k++) clears.set(historyChunkKey(id, k), undefined);
       }
     }
     // A save that fails part-way may leave new chunk keys behind: remember them so they are cleared later.
     for (const [id, layout] of nextLayouts) this.chunkHigh.set(id, Math.max(this.chunkHigh.get(id) ?? 0, layout.refs.length));
     for (const key of this.garbage) if (!clears.has(key)) clears.set(key, undefined);
-    const shards = Object.fromEntries(next.sessions.map(s => {
-      if (this.corrupt.has(s.id)) return [s.id, this.corrupt.get(s.id)];
+    const metaOf = (s: HistorySession): unknown => {
+      if (this.corrupt.has(s.id)) return this.corrupt.get(s.id);
       const entries = next.entries.get(s.id)?.length ?? 0, chunks = entries ? this.layouts.get(s.id)?.refs.length ?? 1 : 1;
-      return [s.id, written.get(s.id) ?? { bytes: entries ? this.shardBytes.get(s.id) ?? 0 : 0, entries, ...(chunks > 1 ? { chunks } : {}) }];
-    }));
-    const index: V2Index = { version: 2, sessions: next.sessions as HistorySession[], shards, ...(this.legacy !== "none" ? { legacyV1: true as const } : {}) };
-    const indexRaw = JSON.stringify(index);
-    if (total + utf8Length(indexRaw) > MAX_BYTES) throw new Error(TOO_LARGE_SAVE);
+      return written.get(s.id) ?? { bytes: entries ? this.shardBytes.get(s.id) ?? 0 : 0, entries, ...(chunks > 1 ? { chunks } : {}) };
+    };
+    // v0.15: a live save that only adds lines leaves the index (every session's metadata) for later.
+    const heldBytes = clears.size ? undefined : this.heldIndexBytes(next, written, metaOf);
+    let indexRaw: string | undefined, shards: Record<string, unknown> | undefined, indexBytes = heldBytes ?? 0;
+    if (heldBytes === undefined) {
+      shards = Object.fromEntries(next.sessions.map(s => [s.id, metaOf(s)]));
+      const index: V2Index = { version: 2, sessions: next.sessions as HistorySession[], shards, ...(this.legacy !== "none" ? { legacyV1: true as const } : {}) };
+      indexRaw = JSON.stringify(index); indexBytes = utf8Length(indexRaw);
+    }
+    // v0.16: only the live budget can refuse a save, and only a save that makes live history larger.
+    // The import budget was applied to each import as it was made (guardImportBudget).
+    const live = this.usageOf(next.sessions, id => after.get(id) ?? this.shardBytes.get(id) ?? 0).live;
+    if (live > MAX_BYTES && live > this.usageOf(this.state.sessions, id => this.shardBytes.get(id) ?? 0).live) throw new Error(TOO_LARGE_SAVE);
     const results = await settleAll(writes, IO_CONCURRENCY, write => this.put(write.key, write.raw));
     // Written or not, those shards may now differ from the cache: the next save rewrites them.
-    const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+    const rejected = results.filter((result): result is PromiseRejectedResult => result.status === "rejected");
+    const failed = rejected.find(result => !(result.reason instanceof SaveLost)) ?? rejected[0]; // a refusal outranks a lost reply
     if (failed) { for (const write of writes) this.diverged.add(write.id); throw failed.reason; }
-    if (indexRaw !== this.indexRaw) {
-      try { await this.put(HISTORY_INDEX_KEY, indexRaw); } catch (error) { for (const write of writes) this.diverged.add(write.id); throw error; }
+    if (indexRaw !== undefined && indexRaw !== this.indexRaw) {
+      // A failed index write may still have landed: what is stored is unknown until the next index write.
+      try { await this.put(HISTORY_INDEX_KEY, indexRaw); } catch (error) { for (const write of writes) this.diverged.add(write.id); this.indexStored = undefined; throw error; }
+      this.indexWrittenAt = Date.now();
     }
     // Committed.
-    this.indexRaw = indexRaw;
+    if (indexRaw !== undefined) {
+      this.indexRaw = indexRaw; this.indexStored = { sessions: next.sessions, shards: shards!, bytes: indexBytes };
+      this.indexBehind.clear(); this.indexHeld = false;
+    } else {
+      this.indexHeld = true; for (const id of written.keys()) this.indexBehind.add(id);
+      // Coalescing was switched off while the chunks were being written: nothing else would write the index.
+      if (!this.delay) void this.flush().catch(() => undefined);
+    }
     for (const [id, layout] of nextLayouts) { this.layouts.set(id, layout); this.setBytes(id, layout.bytes.reduce((n, b) => n + b, 0)); this.diverged.delete(id); }
     for (const id of clears.values()) if (id !== undefined) { this.setBytes(id, undefined); this.diverged.delete(id); this.corrupt.delete(id); this.layouts.delete(id); }
     if (this.legacy === "source") this.legacy = "cleanup";
     return clears;
+  }
+  /**
+   * v0.15: byte size of the index as it would be written, when that write can wait; undefined when it
+   * must happen now. It can wait only while writes are coalesced (a live session), not during flush(),
+   * for at most INDEX_HOLD_MS after the last index write, and only when the stored index differs from
+   * `next` in nothing but updatedAt values and the byte/entry counts of shards that keep their chunk
+   * count and already had entries. A reload from such an index finds every saved line: it reads chunks
+   * by the stored chunk count, skips only shards recorded as empty, and recounts bytes from what it reads.
+   */
+  private heldIndexBytes(next: State, written: ReadonlyMap<string, ShardMeta>, metaOf: (session: HistorySession) => unknown): number | undefined {
+    const stored = this.indexStored, age = Date.now() - this.indexWrittenAt;
+    if (!stored || !this.delay || this.forceIndex || this.legacy !== "none" || age < 0 || age >= INDEX_HOLD_MS) return undefined;
+    if (next.sessions.length !== stored.sessions.length) return undefined;
+    const size = (value: unknown) => utf8Length(JSON.stringify(value));
+    let bytes = stored.bytes;
+    for (let i = 0; i < next.sessions.length; i++) {
+      const now = next.sessions[i]!, was = stored.sessions[i]!;
+      if (now !== was) {
+        if (now.id !== was.id || JSON.stringify({ ...now, updatedAt: "" }) !== JSON.stringify({ ...was, updatedAt: "" })) return undefined;
+        bytes += size(now.updatedAt) - size(was.updatedAt);
+      }
+      if (!written.has(now.id) && !this.indexBehind.has(now.id)) continue;
+      const meta = metaOf(now), before = own(stored.shards, now.id);
+      if (!shardMeta(meta) || !shardMeta(before) || !meta.entries || !before.entries || chunkCount(meta) !== chunkCount(before)) return undefined;
+      bytes += size(meta) - size(before);
+    }
+    return bytes;
   }
   /** Best effort after commit: unreachable keys are retried by later saves. */
   private async cleanup(clears: Map<string, string | undefined>): Promise<void> {
@@ -604,7 +863,7 @@ export class LocalHistoryStore {
     if (this.legacy === "cleanup") { try { await this.put(LEGACY_HISTORY_KEY, ""); this.legacy = "none"; } catch { /* Retried by the next save. */ } }
   }
   private commit(batch: Batch): void {
-    this.state = batch.state; this.flat = undefined;
+    this.state = batch.state; this.flat = undefined; this.rev++;
     for (const [id, session] of batch.owners) if (session === null) this.owners.delete(id); else this.owners.set(id, session);
   }
   private entries(): HistoryEntry[] { return this.flat ??= flatten(this.state); }
@@ -768,11 +1027,14 @@ export class LocalHistoryStore {
    * copy of the same session id. All or nothing: when the save fails (for example the 5 MiB cap),
    * neither the new session nor a half-written one exists and the earlier copy is untouched.
    */
-  async replaceSession(session: HistorySession, entries: HistoryEntry[]): Promise<void> {
+  async replaceSession(session: HistorySession, entries: HistoryEntry[], options: { supersedes?: string } = {}): Promise<void> {
     if (!Array.isArray(entries)) throw invalid();
     const clean = cleanSession(session), cleaned = [...new Map(entries.map(cleanEntry).map(entry => [entry.id, entry])).values()];
     if (cleaned.some(entry => entry.sessionId !== clean.id)) throw new Error("Cannot save history entries without their session.");
     return this.mutate(draft => {
+      // v0.16: an imported document saved under an earlier id is removed in the same save (never a live session).
+      const old = options.supersedes === undefined || options.supersedes === clean.id ? -1 : draft.sessions.findIndex(s => s.id === options.supersedes && importedSession(s));
+      if (old >= 0) { draft.writableSessions().splice(old, 1); draft.dropList(options.supersedes!); }
       const index = draft.sessions.findIndex(s => s.id === clean.id), sessions = draft.writableSessions();
       if (index < 0) sessions.push(clean); else sessions[index] = clean;
       draft.dropList(clean.id);
@@ -795,7 +1057,9 @@ export class LocalHistoryStore {
     const owner = this.owners.get(entryId);
     if (owner !== undefined) return this.state.entries.has(owner) ? owner : undefined;
     for (const [sessionId, entries] of this.state.entries) if (entries.some(entry => entry.id === entryId)) return sessionId;
-    return undefined;
+    // v0.16: a summary record of an imported session (history-retrieval.ts) belongs to that session.
+    const summary = knowledgeEntrySession(entryId);
+    return summary !== undefined && this.state.sessions.some(session => session.id === summary) ? summary : undefined;
   }
   getEntries(sessionId: string): HistoryEntry[] { return copy([...this.state.entries.get(sessionId) ?? NO_ENTRIES]).sort((a, b) => Date.parse(a.occurredAt) - Date.parse(b.occurredAt) || a.id.localeCompare(b.id)); }
   search(query: string, limit?: number): RetrievedMemory[] { return this.rank(query, false).slice(0, bounded(limit, 50, 500)); }

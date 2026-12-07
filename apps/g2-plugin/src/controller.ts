@@ -4,12 +4,16 @@ import {
   type AudioEvent,
   type EvenHubEvent,
 } from "@evenrealities/even_hub_sdk";
-import { countDiagnostic, mainThreadPressure, recordDiagnostic } from "./diagnostics";
+import { countDiagnostic, mainThreadPressure, recordDiagnostic, setDiagnosticsLine } from "./diagnostics";
 import { micHandlerBegin, micHandlerEnd, noteMicDropped, noteMicSend } from "./mic-probe";
 import {
   HelixConversationClient,
   InMemoryNoteSink,
   DirectConversationTransport,
+  buildTranscriptionKeywords,
+  describeTranscriptionStats,
+  type TranscriptionSettings,
+  type TranscriptionStats,
   type ConversationTransport,
   type ConversationClientState,
   type Speaker,
@@ -37,8 +41,12 @@ import {
   type OmiExportResult,
   exportToOmi,
 } from "@helix/conversation-sdk";
-import { markdownSession, omiExportSummary, sessionMarkdown as toSessionMarkdown, vaultFiles as toVaultFiles, type MarkdownFile } from "./knowledge-panel"; // phone agent
+import { markdownImportText, markdownSession, omiExportSummary, omiImportErrorText, omiImportText, sessionMarkdown as toSessionMarkdown, vaultFiles as toVaultFiles, type MarkdownFile, type MarkdownFileOutcome } from "./knowledge-panel"; // phone agent
+import { MarkdownImportPlanner, withSavedAdditions, type OmiImportProgress } from "@helix/conversation-sdk"; // v0.16 imports
+import { MAC_TAP_SOURCE, MacTapLink, tapCaptureBroken, tapCaptureText, tapDiagnosticsLine, tapReasonText, type MicSource, type TapSettings, type TapView } from "./mac-tap"; // v0.17 Mac audio tap
+import { SpeakerRoleTally, normalizedRms, type AudioTapClientOptions, type AudioTapFrame, type AudioTapSocketFactory } from "@helix/conversation-sdk";
 import { joinConcept } from "./history-panel";
+import { historyScopeIds, proposeHistoryCleanup, type HistoryCleanupProposal, type HistoryRemoveScope } from "@helix/conversation-sdk"; // v0.16 history clean-up
 import { firstAccessibleModel } from "@helix/conversation-sdk";
 import { DEFAULT_COPILOT_MODEL, answerProviderInfo, directEndpoint, providerModel, testProviderKey, type ProviderKeyTestResult } from "@helix/conversation-sdk";
 import { RehearsalPlayer, rehearsalScript, type RehearsalResult } from "./rehearsal";
@@ -60,11 +68,14 @@ import {
   DEFAULT_CONFIG,
   type PluginConfig,
   copilotSettingsFromConfig,
+  cuesEnabled,
   applyModePreset,
   CONVERSATION_MODES,
   type ConversationMode,
+  pinnedSpeechLanguage,
+  spokenLanguages,
 } from "./config";
-import { modeProfile, summarizeSession } from "@helix/conversation-sdk";
+import { cueHistoryEntry, modeProfile, summarizeSession, type CopilotCue } from "@helix/conversation-sdk";
 import { SessionNotebook, applyTodoOp, type SessionNotebookData, type TodoOp } from "@helix/conversation-sdk";
 import { EMPTY_OPENAI_KNOWLEDGE, cleanOpenAIKnowledgeState, deleteOpenAIKnowledge, syncOpenAIKnowledge, type KnowledgeDocument, type KnowledgeSyncProgress, type OpenAIKnowledgeState } from "@helix/conversation-sdk";
 import { MIN_RECAP_TRANSCRIPT_CHARS, SESSION_DIGEST_ENDPOINT, SESSION_DIGEST_PROMPT_VERSION, fallbackSessionRecap, isAutoSessionTitle, removeOpenAIKnowledgeDocument, sessionHasContent, sessionRecap, spokenChars, type SessionDigest, type UsageRecord } from "@helix/conversation-sdk";
@@ -100,7 +111,37 @@ export interface AutoImportView {
   readonly lastAttemptAt?: string; readonly lastSuccessAt?: string; readonly lastImported?: number;
   /** Why the last attempt did not import (missing key, Omi error, storage full). */
   readonly lastError?: string;
+  /** v0.16: Omi imports (automatic and by hand) keep summaries and no transcripts. Absent: off. */
+  readonly summariesOnly?: boolean;
 }
+// ---- v0.16 imports ----
+/** The Omi import card: its own progress and outcome, whatever else the status line says. */
+export interface OmiImportView {
+  readonly running: boolean;
+  /** Progress while running, then the outcome with counts and reasons. "" before the first import. */
+  readonly message: string;
+  readonly imported: number; readonly skipped: number; readonly failed: number;
+}
+/** One note to import. `text` may be a function, so a file is read only when its turn comes. */
+export interface MarkdownImportItem {
+  readonly name: string; readonly text: string | (() => Promise<string>);
+  /** Path inside the vault, or the link the note came from. */ readonly path?: string;
+  /** File.lastModified (ms): the date of a note that has none of its own. */ readonly lastModified?: number;
+  /** Pasted text: never replaces another note with the same title. */ readonly pasted?: boolean;
+}
+export interface MarkdownImportProgress { /** Notes finished so far. */ readonly done: number; readonly total: number; /** The note being read now. */ readonly name: string }
+export interface MarkdownImportResult {
+  readonly imported: number; readonly sessionIds: string[]; readonly failed: { name: string; error: string }[];
+  /** Notes left out without an error (the same note twice in one import). */
+  readonly skipped: { name: string; reason: string }[];
+  /** Imported notes that the import limits shortened, with what was cut. */
+  readonly truncated: { name: string; detail: string }[];
+  /** One outcome per note, in the order given. */
+  readonly files: MarkdownFileOutcome[];
+  /** The outcome as one line for the card. */
+  readonly message: string;
+}
+// ---- end v0.16 imports ----
 export interface PdfImportView { readonly running: boolean; readonly parser?: PdfParser; readonly files: readonly PdfFileStatus[] }
 export interface PdfImportRequest {
   readonly parser: PdfParser;
@@ -114,6 +155,7 @@ export interface HistoryState {
   readonly knowledge: KnowledgeBaseView;
   readonly autoImport: AutoImportView;
   readonly pdfImport: PdfImportView;
+  readonly omiImport: OmiImportView;
   readonly sessions: HistorySession[];
   readonly status: string;
   readonly importing: boolean;
@@ -141,12 +183,23 @@ export interface LifecycleFlag {
 export const RESUME_SAME_SESSION_MS = 30 * 60 * 1000;
 /** What History removal reports back to the panel. */
 export interface HistoryRemoval { readonly removed: number; readonly failed: number; readonly pendingInOpenAI: number; readonly message: string }
+/** v0.16: what the wearer ticked in History -> Clean up. A merge moves `fromId` (the later session) into `intoId`. */
+export interface HistoryCleanupPlan { readonly remove: readonly string[]; readonly merge: readonly { readonly fromId: string; readonly intoId: string }[] }
+export interface HistoryCleanupResult extends HistoryRemoval {
+  readonly merged: number;
+  /** Ticked removals and merges left alone because the session no longer qualifies (it gained a summary, a to-do, more speech). */
+  readonly skipped: number;
+}
 /** One model call over a saved transcript (the transport's own fetch, or the Setup key path). */
 type DigestRunner = (session: { title: string; lines: readonly { speaker: string; text: string }[] }) => Promise<SessionDigest>;
 export const RESUME_PROMPT = "Session paused while Helix was in the background · tap to resume";
 export const CONNECT_PROMPT = "Helix is not connected · tap to connect";
 /** A flag older than this is not offered for resume. */
 const LIFECYCLE_MAX_AGE_MS = 12 * 60 * 60 * 1000;
+/** v0.15: the microphone is paused after this long with no detected speech (G2ConversationController.micIdlePauseMs; 0 turns it off). */
+export const MIC_IDLE_PAUSE_MS = 10 * 60 * 1000;
+/** Glasses line for the idle auto-pause. A glasses tap, or Resume on the phone, starts listening again. */
+export const MIC_IDLE_INTERACTION = "PAUSED · NO SPEECH · TAP TO RESUME";
 
 export class G2ConversationController {
   private client?: HelixConversationClient;
@@ -181,6 +234,11 @@ export class G2ConversationController {
    * flushHistory() (page hidden/frozen), disconnect(), dispose(), deletions and imports.
    */
   public liveHistoryWriteDelayMs = 0;
+  /** v0.15: longest Stop / exit wait for history to be saved. Past it the save goes on in the background and Stop still completes. */
+  public historyTeardownWaitMs = 5000;
+  /** v0.15: the saved session list (a copy and a sort of every session), kept until the store saves a change. */
+  private savedSessionsCache?: { revision: number; sessions: readonly HistorySession[] };
+  private readonly knowledgeStamps = new WeakMap<HistorySession, string>();
   /** Longest an answer waits for the saved-knowledge search before going out without it (0: no limit). */
   public knowledgeSearchDeadlineMs = 2500;
   // ---- end history write coalescing ----
@@ -233,8 +291,17 @@ export class G2ConversationController {
   ) { this.history = new LocalHistoryStore(bridge); }
 
   public historySnapshot(): HistoryState {
-    return { knowledge: this.knowledgeBase(), autoImport: this.autoImportView(), pdfImport: this.pdfImportView(), sessions: this.history.listSessions(), status: this.settingsError ?? this.historyStatus, settingsError: this.settingsError, importing: !!this.importAbort,
+    return { knowledge: this.knowledgeBase(), autoImport: this.autoImportView(), pdfImport: this.pdfImportView(), omiImport: this.omiImportView(), sessions: this.savedSessions().slice(), status: this.settingsError ?? this.historyStatus, settingsError: this.settingsError, importing: !!this.importAbort,
       useLocalMemory: this.localMemoryEnabled, liveWebFactCheck: this.webCheckEnabled, autoExplainTerms: this.autoExplainEnabled };
+  }
+  /**
+   * v0.15: one archive pass per saved change, not per emit: status-only emits (one or two per archived
+   * line) and the knowledge-base counts reuse it. The objects are shared with listeners: read only.
+   */
+  private savedSessions(): readonly HistorySession[] {
+    const revision = this.history.revision;
+    if (this.savedSessionsCache?.revision !== revision) this.savedSessionsCache = { revision, sessions: this.history.listSessions() };
+    return this.savedSessionsCache.sessions;
   }
   public subscribeHistory(listener: (state: HistoryState) => void): () => void {
     this.historyListeners.add(listener); listener(this.historySnapshot());
@@ -298,6 +365,80 @@ export class G2ConversationController {
     return left;
   }
   // ---- end v0.13 history ----
+  // ---- v0.16 history: clean-up and remove all ----
+  /** Sessions a bulk action leaves alone: the live one, ones being removed or summarised, and ones whose saved lines cannot be read. */
+  private historyBulkSkip(): Set<string> {
+    return new Set([...(this.session ? [this.session.id] : []), ...this.historyDeletions.keys(), ...this.recapJobs.keys(), ...this.history.corruptSessionIds()]);
+  }
+  /** What History -> Clean up would do (see proposeHistoryCleanup). Nothing changes until applyHistoryCleanup. */
+  public historyCleanupProposal(): HistoryCleanupProposal {
+    return proposeHistoryCleanup(this.savedSessions().map(session => ({ session, entries: this.history.getEntries(session.id) })), { skip: this.historyBulkSkip() });
+  }
+  /**
+   * Carries out the ticked part of a clean-up: merges first (oldest first, so a chain A + B + C ends
+   * up in A), then removals through removeHistorySessions. Only what is in `plan` is touched, and only
+   * what clean-up would still propose now: the preview may be minutes old, and a session that gained a
+   * summary, a to-do or more speech since is left alone and counted in `skipped`.
+   * A merge drops the two generated summaries (they no longer cover the session): the two overviews stay,
+   * joined, and with a key and summaries on, one new summary of the whole session is written.
+   * Caller shows the preview and confirms before calling this API.
+   */
+  public async applyHistoryCleanup(plan: HistoryCleanupPlan, key = ""): Promise<HistoryCleanupResult> {
+    const skip = this.historyBulkSkip(), moved = new Map<string, string>(), gone: string[] = [], survivors = new Set<string>();
+    let mergeFailed = 0, stale = 0;
+    const offered = new Set(this.historyCleanupProposal().merges.map(merge => `${merge.fromId}\n${merge.intoId}`));
+    const startOf = (id: string) => Date.parse(this.history.getSession(id)?.startedAt ?? "");
+    const pairs = [...plan.merge].sort((a, b) => startOf(a.fromId) - startOf(b.fromId));
+    for (const pair of pairs) {
+      const into = moved.get(pair.intoId) ?? pair.intoId, from = this.history.getSession(pair.fromId), target = this.history.getSession(into);
+      if (!from || !target || from.id === target.id || from.source !== "helix" || target.source !== "helix" || skip.has(from.id) || skip.has(target.id)) { mergeFailed++; continue; }
+      if (!offered.has(`${pair.fromId}\n${pair.intoId}`)) { stale++; continue; }
+      try {
+        const titled = !!target.recap || !isAutoSessionTitle(target, this.history.getEntries(into));
+        await this.history.mergeSession(from.id, into);
+        moved.set(from.id, into); gone.push(from.id); survivors.add(into); this.mergedInto.set(from.id, into); this.titles.delete(from.id); this.titles.delete(into);
+        // mergeSession drops both overviews and recaps: keep what they said (and a generated title) until a new summary is written.
+        const overview = [target.overview, from.overview].map(text => text?.trim()).filter(Boolean).join(" ");
+        const record = overview || target.recap || from.recap ? this.openHistorySession(into) : undefined;
+        if (record) await this.history.updateSessionRecap(into, { ...(overview ? { overview } : {}), recap: { origin: "fallback" as const, generatedAt: new Date().toISOString() },
+          ...(titled ? {} : { title: from.recap ? from.title : fallbackSessionRecap(record.session, record.entries).title }) }).catch(() => undefined);
+      } catch { mergeFailed++; }
+    }
+    if (gone.length) { try { await this.history.flush(); } catch { /* reported by the next save */ } }
+    // A merged-away session's file in the OpenAI knowledge base goes too; the surviving session is re-sent by the next Sync.
+    const mergedPending = gone.length ? await this.forgetOpenAIKnowledge(gone, key) : 0;
+    // One summary call per surviving session, as at a session end (same switch, same minimum of speech).
+    if (key.trim() && this.summarizeOnEnd && !this.disposed) for (const id of survivors) {
+      const record = this.openHistorySession(id);
+      if (!record || this.recapJobs.has(id) || spokenChars(record.entries) < MIN_RECAP_TRANSCRIPT_CHARS) continue;
+      const fetcher = this.keyTestFetch ?? ((url: string, init?: RequestInit) => globalThis.fetch(url, init)), model = this.digestModel();
+      const job = this.writeRecap(id, model, session => summarizeSession(fetcher, key, model, session, { onUsage: usage => this.presentation.applyUsage(usage) })).catch(() => undefined) // the joined overviews stay
+        .finally(() => { if (this.recapJobs.get(id) === job) this.recapJobs.delete(id); if (!this.disposed) this.emitHistory(); });
+      this.recapJobs.set(id, job);
+    }
+    // Removals are checked against what is true now, after the merges: a session a merge just filled stays.
+    const still = new Set(this.historyCleanupProposal().removals.map(item => item.id));
+    const wanted = [...new Set(plan.remove)].filter(id => !moved.has(id) && !skip.has(id));
+    const remove = wanted.filter(id => still.has(id) || !this.history.getSession(id));
+    stale += wanted.length - remove.length;
+    const removal: HistoryRemoval = remove.length ? await this.removeHistorySessions(remove, key) : { removed: 0, failed: 0, pendingInOpenAI: 0, message: "" };
+    const merged = gone.length, pendingInOpenAI = removal.pendingInOpenAI + mergedPending;
+    const message = [merged ? `${merged === 1 ? "1 session" : `${merged} sessions`} merged into the one before.` : "", mergeFailed ? `${mergeFailed} could not be merged.` : "",
+      removal.message || (merged || mergeFailed || stale ? "" : "Nothing was changed."),
+      stale ? `${stale} left as ${stale === 1 ? "it is: it" : "they are: they"} changed after the list was made.` : "",
+      mergedPending && !removal.pendingInOpenAI ? "The OpenAI knowledge base catches up at the next Sync (Knowledge tab)." : ""].filter(Boolean).join(" ");
+    this.setHistoryStatus(message);
+    return { removed: removal.removed, failed: removal.failed + mergeFailed, pendingInOpenAI, merged, skipped: stale, message };
+  }
+  /** Sessions History -> Remove all would remove for a scope ("all" includes PDF documents). The live session always stays. */
+  public historyScopeIds(scope: HistoryRemoveScope): string[] { return historyScopeIds(this.savedSessions(), scope, this.session ? [this.session.id] : []); }
+  /** Removes every saved session of a scope, through removeHistorySessions. Caller confirms with the count first. */
+  public removeAllHistory(scope: HistoryRemoveScope, key = ""): Promise<HistoryRemoval> {
+    const ids = this.historyScopeIds(scope);
+    if (!ids.length) return Promise.resolve({ removed: 0, failed: 0, pendingInOpenAI: 0, message: "Nothing to remove." });
+    return this.removeHistorySessions(ids, key);
+  }
+  // ---- end v0.16 history ----
   /** Caller confirms user-triggered deletion before calling this API. */
   public async deleteHistorySession(id: string): Promise<void> {
     const pending = this.historyDeletions.get(id);
@@ -327,28 +468,51 @@ export class G2ConversationController {
     if (this.importAbort) throw new Error("An Omi import is already running.");
     const abort = new AbortController(); this.importAbort = abort;
     this.bulkHistoryWrites++; this.syncHistoryWriteDelay(); // Sequential awaited writes: no coalescing window.
-    this.setHistoryStatus("Importing Omi conversations…");
+    // v0.16: the card has its own line (omiImport), so an error that names neither Omi nor conversations still shows there.
+    let latest: OmiImportProgress | undefined;
+    const report = (message: string, running: boolean) => {
+      this.omiImport = { running, message, imported: latest?.imported ?? 0, skipped: latest?.skipped ?? 0, failed: latest?.failed ?? 0 };
+      this.setHistoryStatus(message);
+    };
+    report("Importing Omi conversations…", true);
     const archives = this.archiveQueue;
     const completion = (async () => {
       try {
         await archives;
         // v0.13 skipInvalid: one conversation Helix cannot read is counted and skipped instead of failing every import.
-        const result = await importOmiConversations({ skipInvalid: true, ...request, store: this.history, signal: abort.signal,
-          onProgress: progress => this.setHistoryStatus(`Imported ${progress.imported} conversations · ${progress.pages} pages`) });
-        this.lastOmiImport = { ok: true, imported: result.imported, skipped: result.skipped ?? 0 };
-        this.setHistoryStatus(`Import complete: ${result.imported} conversations processed${result.skipped ? ` · ${result.skipped} skipped (Omi returned them in a form Helix cannot read)` : ""}. Repeated imports update existing records.`);
-      } catch (error) { this.lastOmiImport = { ok: false, message: errorMessage(error) }; this.setHistoryStatus(errorMessage(error)); }
+        const result = await importOmiConversations({ skipInvalid: true, ...(this.autoImport.summariesOnly ? { summariesOnly: true } : {}), ...request, store: this.history, signal: abort.signal,
+          onProgress: progress => { latest = progress; report(omiImportText(progress, false), true); } });
+        latest = result;
+        const message = omiImportText(result, true);
+        // A conversation that could not be saved (the import budget is full) makes the run a failure with that reason.
+        this.lastOmiImport = result.failed ? { ok: false, message } : { ok: true, imported: result.imported, skipped: result.skipped ?? 0 };
+        report(message, false);
+      } catch (error) {
+        const message = omiImportErrorText(errorMessage(error), latest);
+        this.lastOmiImport = { ok: false, message }; report(message, false);
+      }
       finally { this.importAbort = undefined; this.importCompletion = undefined; this.bulkHistoryWrites--; this.syncHistoryWriteDelay(); this.emitHistory(); }
     })();
     this.importCompletion = completion;
     await completion;
   }
   public cancelImport(): void { this.importAbort?.abort(); }
+  // ---- v0.16 imports ----
+  private omiImport: OmiImportView = { running: false, message: "", imported: 0, skipped: 0, failed: 0 };
+  public omiImportView(): OmiImportView { return this.omiImport; }
+  /** Omi imports keep summaries and no transcripts (saved with the auto-import switch; used by automatic imports too). */
+  public async setOmiSummariesOnly(enabled: boolean): Promise<void> {
+    const { summariesOnly: _old, ...kept } = this.autoImport;
+    this.autoImport = enabled ? { ...kept, summariesOnly: true } : kept;
+    this.emitHistory();
+    await this.saveAutoImport();
+  }
+  // ---- end v0.16 imports ----
 
   // ---- v0.13 Omi auto-import ----
   /** Outcome of the most recent importOmi() run (it reports through the status line and never throws). */
   private lastOmiImport?: { ok: true; imported: number; skipped: number } | { ok: false; message: string };
-  private autoImport: { enabled: boolean; lastAttemptAt?: string; lastSuccessAt?: string; lastImported?: number; lastError?: string } = { enabled: false };
+  private autoImport: { enabled: boolean; lastAttemptAt?: string; lastSuccessAt?: string; lastImported?: number; lastError?: string; summariesOnly?: boolean } = { enabled: false };
   private autoImportRunning = false;
   private autoImportKey?: () => string;
   private autoImportTimer?: ReturnType<typeof setInterval>;
@@ -505,10 +669,13 @@ export class G2ConversationController {
     // Only worth an archive pass when the OpenAI store is in use.
     if (this.knowledgeSource === "openai" || this.openaiKnowledge.vectorStoreId) {
       const saved = new Set<string>();
-      for (const session of this.history.listSessions()) {
+      for (const session of this.savedSessions()) {
         saved.add(session.id);
         if (session.id === live) continue;
-        if (files[session.id]?.stamp !== this.knowledgeStamp(session)) pending++;
+        // v0.15: these objects live for one saved revision, so their stamp (entry count included) is computed once.
+        let stamp = this.knowledgeStamps.get(session);
+        if (stamp === undefined) this.knowledgeStamps.set(session, stamp = this.knowledgeStamp(session));
+        if (files[session.id]?.stamp !== stamp) pending++;
       }
       for (const id of Object.keys(files)) if (!saved.has(id)) removals++;
     }
@@ -582,6 +749,11 @@ export class G2ConversationController {
   // ---- end knowledge base ----
 
   public dismissCue(): void { this.presentation.dismissCue(); }
+  /** v0.16: the wearer marked a line to say as said (phone tap or glasses tap): phone, glasses and copilot all drop it. */
+  public markLineSaid(id: string): void {
+    this.presentation.markSuggestionSaid(id);
+    (this.transport as (ConversationTransport & { markSuggestionSaid?: (id: string) => boolean }) | undefined)?.markSuggestionSaid?.(id);
+  }
   public dismissInsight(id: string): void { this.presentation.dismissInsight(id); }
   public async explainTerm(): Promise<void> {
     await this.ask("Using the whole captured conversation, directly explain one recent technical term in the speech language. Preserve ambiguity. If there is no clear technical term, say so briefly.");
@@ -652,6 +824,8 @@ export class G2ConversationController {
     this.webCheckEnabled = this.config.liveWebFactCheck;
     this.autoExplainEnabled = this.config.autoExplainTerms;
     this.presentation.setMode(this.config.conversationMode);
+    this.syncCues();
+    setDiagnosticsLine("audio tap", () => tapDiagnosticsLine(this.tap.view(), this.micSource === MAC_TAP_SOURCE));
     try {
       const saved = JSON.parse(await this.bridge.getLocalStorage(OPENAI_KNOWLEDGE_STORAGE_KEY) || "{}") as { source?: unknown; state?: unknown };
       this.openaiKnowledge = cleanOpenAIKnowledgeState(saved.state);
@@ -662,7 +836,8 @@ export class G2ConversationController {
       const text = (value: unknown) => typeof value === "string" && value.length <= 600 ? value : undefined;
       const lastAttemptAt = text(saved.lastAttemptAt), lastSuccessAt = text(saved.lastSuccessAt), lastError = text(saved.lastError);
       this.autoImport = { enabled: saved.enabled === true, ...(lastAttemptAt ? { lastAttemptAt } : {}), ...(lastSuccessAt ? { lastSuccessAt } : {}), ...(lastError ? { lastError } : {}),
-        ...(typeof saved.lastImported === "number" && Number.isSafeInteger(saved.lastImported) ? { lastImported: saved.lastImported } : {}) };
+        ...(typeof saved.lastImported === "number" && Number.isSafeInteger(saved.lastImported) ? { lastImported: saved.lastImported } : {}),
+        ...(saved.summariesOnly === true ? { summariesOnly: true } : {}) };
     } catch { /* auto-import stays off */ }
     try { await this.history.load(); await this.tidyHistory(); this.setHistoryStatus("History is saved only on this phone."); }
     catch (error) { this.setHistoryStatus(errorMessage(error)); }
@@ -692,6 +867,7 @@ export class G2ConversationController {
 
     let config: PluginConfig = { ...persistedConfigFromForm(form), ...(this.config.modePrompts ? { modePrompts: this.config.modePrompts } : {}) };
     this.config = config;
+    this.syncCues();
     this.localMemoryEnabled = config.useLocalMemory;
     this.webCheckEnabled = config.liveWebFactCheck;
     this.autoExplainEnabled = config.autoExplainTerms;
@@ -723,13 +899,20 @@ export class G2ConversationController {
         : { items: [], searchedEntries: 0, matched: 0 },
       retrieveMemoryAsync: (query, sessionId, signal) => this.searchKnowledge(query, sessionId, signal),
       openaiKnowledge: () => this.openaiKnowledgeSource(),
-      onUplink: state => countDiagnostic(state === "paused" ? "uplink-pause" : "uplink-resume"),
+      onUplink: state => { countDiagnostic(state === "paused" ? "uplink-pause" : "uplink-resume"); if (this.session?.id === session.id) this.noteUplink(state); },
+      // v0.16.1 speech recognition, read live from Setup: spoken languages, accuracy, noise reduction, spelling hints.
+      transcription: () => this.transcriptionSettings(session.id),
+      idleGate: () => this.config.speechSilenceGate !== false,
+      onTranscriptionNotice: (kind, detail) => { if (this.session?.id === session.id) this.noteTranscription(kind, detail); },
       copilot: this.copilotCallbacks(session.id),
       onUsage: usage => { if (this.session?.id === session.id) this.presentation.applyUsage(usage); },
       onAnswerMeta: meta => { if (this.session?.id === session.id) this.presentation.applyAnswerMeta(meta); },
       onMemoryRetrieved: (items, questionId) => {
         if (this.session?.id !== session.id) return;
+        // Kept for the most recent 50 questions (archiveEvent reads it when the answer completes).
+        this.memoryByQuestion.delete(questionId ?? "");
         this.memoryByQuestion.set(questionId ?? "", items);
+        if (this.memoryByQuestion.size > 50) this.memoryByQuestion.delete(this.memoryByQuestion.keys().next().value!);
         this.presentation.setMemorySources(items, questionId);
       },
       factCheck: { enabled: () => this.webCheckEnabled, onResult: result => this.handleFactCheck(result), news: () => this.config.newsSearch !== false },
@@ -742,6 +925,8 @@ export class G2ConversationController {
       modeInstructions: mode => this.config.modePrompts?.[mode],
     });
     this.transport = transport;
+    this.uplinkIdle = false; // idle auto-pause: a new session has not reported silence yet
+    this.startTranscriptionLog(session.id);
     // Respect the selection when the project can call it; otherwise switch visibly
     // (never silently) to the best accessible model and save that choice.
     // The OpenAI model-list check only applies when OpenAI answers; a direct provider (DeepSeek, Qwen, GLM, Kimi)
@@ -763,12 +948,15 @@ export class G2ConversationController {
       const has = new Set(accessible);
       const model = has.has(config.model) ? config.model : firstAccessibleModel("answer", accessible) ?? config.model;
       const copilotModel = has.has(config.copilotModel) ? config.copilotModel : firstAccessibleModel("copilot", accessible) ?? config.copilotModel;
-      if (model !== config.model || copilotModel !== config.copilotModel) {
-        const changes = [model !== config.model ? `answers ${config.model} → ${model}` : "", copilotModel !== config.copilotModel ? `copilot ${config.copilotModel} → ${copilotModel}` : ""].filter(Boolean).join(", ");
+      // Live cues: a cue model the project cannot call follows the answer model.
+      const cueModel = !config.cueModel || has.has(config.cueModel) ? config.cueModel : model;
+      if (model !== config.model || copilotModel !== config.copilotModel || cueModel !== config.cueModel) {
+        const changes = [model !== config.model ? `answers ${config.model} → ${model}` : "", copilotModel !== config.copilotModel ? `copilot ${config.copilotModel} → ${copilotModel}` : "",
+          cueModel !== config.cueModel ? `cues ${config.cueModel} → ${cueModel}` : ""].filter(Boolean).join(", ");
         this.presentation.notice(`model-access-${session.id}`, "Model switched", `Your OpenAI project can't use the selected model. Using ${changes}. Change it in Setup.`);
-        config = { ...config, model, copilotModel };
+        config = { ...config, model, copilotModel, ...(cueModel ? { cueModel } : {}) };
         this.config = config;
-        void this.saveSettings({ ...form, model, copilotModel }).catch(() => undefined);
+        void this.saveSettings({ ...form, model, copilotModel, ...(cueModel ? { cueModel } : {}) }).catch(() => undefined);
       }
       for (const listener of this.modelAccessListeners) listener({ accessible, model, copilotModel });
     }
@@ -793,7 +981,7 @@ export class G2ConversationController {
       onListenerError: (error) => this.handleError(error),
     });
     this.client = client;
-    this.unsubscribeClientEvent = client.subscribe((event) => { this.presentation.apply(event); this.archiveEvent(event); this.notebookTranscript(event); });
+    this.unsubscribeClientEvent = client.subscribe((event) => { this.micQuietSince = Date.now(); this.presentation.apply(event); this.archiveEvent(event); this.notebookTranscript(event); });
     this.unsubscribeClientState = client.subscribeState(this.handleClientState);
 
     try {
@@ -859,15 +1047,59 @@ export class G2ConversationController {
       return;
     }
     const source = this.micSource;
-    const opened = await this.bridge.audioControl(true, source);
-    if (!opened) throw new Error(`G2 refused to start the ${source === AudioInputSource.Phone ? "phone" : "glasses"} microphone`);
-    if (client !== this.client || this.disposed || this.exiting) {
-      await this.bridge.audioControl(false, source);
-      return;
+    let opened: boolean | "timeout";
+    const attempt = ++this.micOpenSeq;
+    if (source === MAC_TAP_SOURCE) {
+      // The Mac audio tap is not an Even microphone: the glasses microphone stays closed (battery, the BLE
+      // audio path, and the audio-event queue the overload guard exists for). Throws when no valid code is set.
+      this.tap.listen();
+      this.tapPageSuspended = false;
+      opened = true;
+    } else {
+      this.micOpening++; // audio that arrives before the reply is not "audio while the microphone is off"
+      try { opened = await this.micControl(true, source, MIC_OPEN_DEADLINE_MS, ok => this.lateOpenReply(attempt, ok)); } finally { this.micOpening--; }
+      // No reply in time (replies wait behind queued audio events): carry on as open so the control chain is
+      // never held. The open stays unconfirmed: the reply is still read when it comes, and a microphone that
+      // delivers nothing is opened once more and then reported (noteUnconfirmedOpen, micWatch).
+      if (opened === "timeout") recordDiagnostic("mic-open-unconfirmed", `no reply in ${MIC_OPEN_DEADLINE_MS / 1000} s · treated as open`);
+      else if (!opened) throw new Error(`G2 refused to start the ${source === AudioInputSource.Phone ? "phone" : "glasses"} microphone`);
+      if (client !== this.client || this.disposed || this.exiting) {
+        await this.micControl(false, source, MIC_CLOSE_DEADLINE_MS);
+        return;
+      }
     }
     this.micOn = true; this.audioLastAt = 0; this.micWrongSource = 0; this.micRightSource = 0;
+    this.micIdlePaused = false; this.micQuietSince = Date.now(); this.micHeardAt = 0; this.micSilentTried = false; this.micUnconfirmed = 0;
+    this.uplinkOpenAt = this.uplinkIdle ? 0 : Date.now(); // until the gate reports otherwise the uplink is open from here
+    if (opened === "timeout") this.noteUnconfirmedOpen(attempt);
+    this.startMicWatch();
     this.presentation.setStatus("listening");
     this.persistLifecycle();
+    this.watchTap();
+    this.watchTap();
+  }
+
+  /** One audioControl call that cannot hold its caller forever: "timeout" when the host has not answered by the deadline. */
+  private async micControl(open: boolean, source: MicSource, deadlineMs: number, onLate?: (ok: boolean) => void): Promise<boolean | "timeout"> {
+    // v0.17: with the Mac audio tap selected there is no Even microphone to open or close. Every guard,
+    // retry and watchdog path ends here or in sendMic, so none of them can open the glasses microphone
+    // behind the wearer's back (they cannot run for tap audio anyway: it never enters trackAudioLoad).
+    if (source === MAC_TAP_SOURCE) return true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<"timeout">(done => { timer = setTimeout(() => done("timeout"), deadlineMs); });
+    const call = this.bridge.audioControl(open, source);
+    try {
+      const reply = await Promise.race([call, late]);
+      // The call is still queued in the host: its answer, when it comes, goes to onLate (a failure counts as a refusal).
+      if (reply === "timeout" && onLate) void call.then(ok => onLate(ok === true), () => onLate(false));
+      return reply;
+    } finally { clearTimeout(timer); }
+  }
+  /** Best-effort microphone command: not awaited, never throws. */
+  private sendMic(open: boolean): void {
+    const source = this.micSource;
+    if (source === MAC_TAP_SOURCE) return; // not an Even microphone (see micControl)
+    try { void this.bridge.audioControl(open, source).catch(() => undefined); } catch { /* best effort */ }
   }
 
   public async togglePause(): Promise<void> {
@@ -881,6 +1113,7 @@ export class G2ConversationController {
       await this.closeMic();
       await this.audioDrained();
       await this.commitIfAudioAvailable();
+      this.logTranscription("pause");
       this.presentation.setStatus("paused");
       this.presentation.setInteraction("PAUSED / RESUME ON PHONE");
     });
@@ -898,11 +1131,43 @@ export class G2ConversationController {
   private async closeMic(): Promise<void> {
     if (!this.micOn) return;
     this.micOn = false; this.clearAudioPause();
+    const source = this.micSource;
+    if (source === MAC_TAP_SOURCE) {
+      // Not listening (pause, hold released, idle auto-pause): the Mac must stop capturing. A live link is
+      // paused (resuming is instant), any other is closed. There is no Even microphone to close.
+      this.tapPageSuspended = false;
+      this.tap.pause();
+      this.watchTap();
+      this.persistLifecycle();
+      return;
+    }
     try {
       // The SDK sends "glasses" when no source is given, which would leave the phone microphone running.
-      if (!await this.bridge.audioControl(false, this.micSource)) throw new Error("G2 refused to stop the microphone");
-    } catch (error) { this.micOn = true; throw error; }
+      const closed = await this.micControl(false, source, MIC_CLOSE_DEADLINE_MS);
+      // No reply in time: the microphone stays off here and the control chain moves on. If audio keeps
+      // arriving, receiveAudio sends the close again. An explicit refusal is still reported to the user.
+      if (closed === "timeout") recordDiagnostic("mic-close-unconfirmed", `pause · no reply in ${MIC_CLOSE_DEADLINE_MS / 1000} s`);
+      else if (!closed) throw new Error("G2 refused to stop the microphone");
+    } catch (error) { this.micOn = true; this.startMicWatch(); throw error; }
     this.persistLifecycle();
+  }
+
+  /**
+   * Stop / exit: the microphone close never gates the teardown (a refused, failed or unanswered close used to
+   * leave the provider session running under status "stopped"). False when the host did not confirm it.
+   */
+  private async closeMicForTeardown(context: "stop" | "exit"): Promise<boolean> {
+    const wasOn = this.micOn;
+    this.micOn = false; this.clearAudioPause(); this.micIdlePaused = false;
+    if (!wasOn) return true;
+    let detail: string;
+    try {
+      const closed = await this.micControl(false, this.micSource, MIC_TEARDOWN_DEADLINE_MS);
+      if (closed === true) return true;
+      detail = closed === "timeout" ? `no reply in ${MIC_TEARDOWN_DEADLINE_MS / 1000} s` : "refused";
+    } catch (error) { detail = errorMessage(error); }
+    recordDiagnostic("mic-close-unconfirmed", `${context} · ${detail}`);
+    return false;
   }
 
   public async beginHold(): Promise<void> {
@@ -921,6 +1186,7 @@ export class G2ConversationController {
     return this.control(async () => {
       if (!this.holding) return; // Duplicate/orphan release must not send twice.
       this.holding = false;
+      this.micQuietSince = Date.now(); // a hold is the wearer using Helix: the idle auto-pause counts from here
       const pauseAfter = this.holdOpenedMic;
       this.holdOpenedMic = false;
       if (pauseAfter) await this.closeMic();
@@ -993,6 +1259,8 @@ export class G2ConversationController {
     this.cancelClick();
     this.clickTimer = setTimeout(() => {
       this.clickTimer = undefined;
+      // Idle auto-pause: the glasses said "tap to resume", so this tap is the existing pause/resume action.
+      if (this.micIdlePaused && !this.micOn && this.client?.state === "active") { void this.togglePause().catch(error => this.handleError(error)); return; }
       if (this.routeHudGesture("click")) return; // HUD: context-sensitive tap
       void this.askContext("local").catch(error => this.handleError(error));
     }, 250);
@@ -1003,6 +1271,7 @@ export class G2ConversationController {
     const config = persistedConfigFromForm(form);
     this.config = { ...config, useLocalMemory: this.localMemoryEnabled, liveWebFactCheck: this.webCheckEnabled, autoExplainTerms: this.autoExplainEnabled,
       ...(this.config.modePrompts ? { modePrompts: this.config.modePrompts } : {}) };
+    this.syncCues();
     const save = this.settingsQueue.then(async () => {
       try {
         if (!await this.bridge.setLocalStorage(CONFIG_STORAGE_KEY, JSON.stringify(this.config))) throw new Error("settings save failed");
@@ -1159,7 +1428,12 @@ export class G2ConversationController {
    * replaces that fallback; without a key, with too little speech, or when the call fails, the
    * fallback stays (History → open the session → Generate summary retries).
    */
-  private async finalizeSession(ended: HistorySession, run?: { model: string; digest: DigestRunner }): Promise<void> {
+  private finalizeSession(ended: HistorySession, run?: { model: string; digest: DigestRunner }): Promise<void> {
+    // v0.15: Stop does not hang on an unanswered save. The end time, title and summary are still worked out
+    // from the whole saved session: behind the session-end save, also when that outlasts the wait.
+    return this.withinTeardown(this.historySettled.then(() => this.finalizeSessionNow(ended, run)));
+  }
+  private async finalizeSessionNow(ended: HistorySession, run?: { model: string; digest: DigestRunner }): Promise<void> {
     let id = ended.id;
     try {
       const saved = this.history.getSession(id);
@@ -1270,6 +1544,9 @@ export class G2ConversationController {
     return transport && typeof transport.injectTranscript === "function" ? transport as ConversationTransport & CopilotTransport : undefined;
   }
 
+  /** The glasses and the phone follow the Live cues switch (concept and lookup pop-ups give way to cues). */
+  private syncCues(): void { this.presentation.setCuesEnabled(cuesEnabled(this.config)); }
+
   private copilotCallbacks(sessionId: string): CopilotCallbacks {
     const live = () => this.session?.id === sessionId && !this.disposed && !this.exiting;
     return {
@@ -1284,6 +1561,9 @@ export class G2ConversationController {
       onClaim: claim => { if (live()) this.presentation.applyClaim(claim); },
       // v0.8 People (phone agent): live People tab + persisted session people.
       onPerson: person => { if (live()) { this.presentation.applyPerson(person); this.noteSessionPerson(sessionId, person); } },
+      // v0.17 live cues: the phone Cues list and the glasses pop-up scheduler (ranking, pacing and age are the HUD's).
+      // v0.17: a delivered cue is also saved with the session (History → AI cues), with its full provenance.
+      onCue: cue => { if (live()) { this.presentation.applyCue(cue); this.archiveCue(cue); } },
       // Notes mode: the copilot edits the session notebook (to-do operations, running notes).
       notebook: () => live() ? this.notebook : undefined,
     };
@@ -1307,6 +1587,7 @@ export class G2ConversationController {
   }
   private noteSessionConcept(sessionId: string, term: string, explanation: string): void {
     if (!term?.trim()) return;
+    if (sessionId === this.keywordSessionId) { this.keywordTerms.delete(term.trim().toLowerCase()); this.keywordTerms.set(term.trim().toLowerCase(), term.trim()); }
     this.knowledgeDraft(sessionId).concepts.set(term.trim().toLowerCase(), joinConcept(term, explanation ?? ""));
     this.scheduleKnowledgeFlush();
   }
@@ -1386,30 +1667,59 @@ export class G2ConversationController {
     const sessions = this.history.listSessions().filter(session => !wanted || wanted.has(session.id));
     return sessions.length ? toVaultFiles(sessions.map(session => ({ session: this.titled(session), entries: this.history.getEntries(session.id) }))) : [];
   }
-  /** Obsidian -> Helix: parse .md notes and store them as source "obsidian" sessions. */
-  public async importMarkdownFiles(files: readonly { name: string; text: string }[]): Promise<{ imported: number; sessionIds: string[]; failed: { name: string; error: string }[] }> {
+  /**
+   * Obsidian -> Helix: parse .md notes and store them as source "obsidian" sessions.
+   * v0.16: notes are read, parsed and saved one at a time (`text` may be a function that reads the file),
+   * with progress per note. Each note replaces its earlier copy as a whole, so lines removed from the note
+   * do not stay; when it does not fit (the import budget is full) the earlier copy stays and the note is
+   * reported as failed with that reason. Two notes with one file name are both kept, and a note saved by
+   * an earlier version under its old id is replaced, not doubled (MarkdownImportPlanner).
+   */
+  public async importMarkdownFiles(files: readonly MarkdownImportItem[], options: { onProgress?: (progress: MarkdownImportProgress) => void } = {}): Promise<MarkdownImportResult> {
     if (this.disposed || this.exiting) throw new Error("Helix has exited.");
-    const parsed: { session: HistorySession; entries: HistoryEntry[] }[] = [];
-    const failed: { name: string; error: string }[] = [];
-    for (const file of files.slice(0, 200)) {
-      try { parsed.push(markdownSession(file.name, file.text)); } catch (error) { failed.push({ name: file.name, error: errorMessage(error) }); }
-    }
-    // v0.13: files past the batch limit are reported, not silently dropped.
-    for (const file of files.slice(200)) failed.push({ name: file.name, error: "Only 200 notes can be imported at once. Import this one in the next batch." });
-    const sessionIds: string[] = [];
+    const batch = files.slice(0, 200), outcomes: MarkdownFileOutcome[] = [];
+    const sessionIds: string[] = [], failed: { name: string; error: string }[] = [], skipped: { name: string; reason: string }[] = [], truncated: { name: string; detail: string }[] = [], superseded: string[] = [];
     await this.archiveQueue;
     this.bulkHistoryWrites++; this.syncHistoryWriteDelay();
+    const planner = new MarkdownImportPlanner(this.history);
     try {
-      for (const { session, entries } of parsed) {
+      for (const [index, file] of batch.entries()) {
+        try { options.onProgress?.({ done: index, total: batch.length, name: file.name }); } catch { /* progress display only */ }
         try {
-          await this.history.upsertSession({ ...session, source: "obsidian" });
-          if (entries.length) await this.history.upsertEntries(entries.map(entry => ({ ...entry, sessionId: session.id })));
+          const text = typeof file.text === "function" ? await file.text() : file.text;
+          const parsed = markdownSession(file.name, text, { ...(file.path ? { path: file.path } : {}), ...(file.lastModified ? { lastModified: file.lastModified } : {}), ...(file.pasted ? { pasted: true } : {}) });
+          const placed = planner.place(parsed, { pasted: !!file.pasted });
+          if (placed.duplicate) {
+            const reason = "The same note is in this import twice";
+            skipped.push({ name: file.name, reason }); outcomes.push({ name: file.name, state: "skipped", detail: reason });
+            continue;
+          }
+          const { session, entries } = placed.note;
+          // One all-or-nothing save: when it fails, nothing of the new version exists and the earlier copy is untouched.
+          // What was added to the saved copy on this phone (a generated summary, to-dos, notes) stays unless the note defines it.
+          const saved = this.history.getSession(session.id) ?? (placed.supersedes ? this.history.getSession(placed.supersedes) : undefined);
+          await this.history.replaceSession(withSavedAdditions({ ...session, source: "obsidian" }, saved?.source === "obsidian" ? saved : undefined), entries, placed.supersedes ? { supersedes: placed.supersedes } : {});
           sessionIds.push(session.id);
-        } catch (error) { failed.push({ name: session.title, error: errorMessage(error) }); }
+          if (placed.supersedes) superseded.push(placed.supersedes);
+          if (placed.note.truncated) truncated.push({ name: file.name, detail: placed.note.truncated });
+          outcomes.push({ name: file.name, state: "imported", ...(placed.note.truncated ? { detail: placed.note.truncated } : {}) });
+        } catch (error) {
+          const message = errorMessage(error);
+          failed.push({ name: file.name, error: message });
+          outcomes.push({ name: file.name, state: "failed", detail: message.replace(`${file.name}: `, "") });
+        }
       }
     } finally { this.bulkHistoryWrites--; this.syncHistoryWriteDelay(); }
-    this.setHistoryStatus(`Imported ${sessionIds.length} Obsidian note${sessionIds.length === 1 ? "" : "s"}${failed.length ? ` · ${failed.length} failed` : ""}.`);
-    return { imported: sessionIds.length, sessionIds, failed };
+    // v0.13: files past the batch limit are reported, not silently dropped.
+    for (const file of files.slice(200)) {
+      const error = "Only 200 notes can be imported at once. Import this one in the next batch.";
+      failed.push({ name: file.name, error }); outcomes.push({ name: file.name, state: "failed", detail: error });
+    }
+    // A note that moved to its new id leaves no copy behind in the OpenAI knowledge base: the next Sync removes the old file.
+    if (superseded.length) await this.forgetOpenAIKnowledge(superseded, "").catch(() => 0);
+    const message = markdownImportText(outcomes);
+    this.setHistoryStatus(message);
+    return { imported: sessionIds.length, sessionIds, failed, skipped, truncated, files: outcomes, message };
   }
   public omiExportSupport(): { supported: boolean; reason: string } {
     return { supported: true, reason: "" };
@@ -1428,7 +1738,7 @@ export class G2ConversationController {
     const results: OmiExportResult[] = [];
     for (const [index, { session, entries }] of batch.entries()) {
       this.setHistoryStatus(`Sending to Omi… ${index + 1}/${batch.length}`);
-      const result = await exportToOmi({ key: omiKey, session, entries, ...(signal ? { signal } : {}), ...(this.config.locale ? { language: this.config.locale } : {}) });
+      const result = await exportToOmi({ key: omiKey, session, entries, ...(signal ? { signal } : {}), ...(pinnedSpeechLanguage(this.config) ? { language: pinnedSpeechLanguage(this.config)! } : {}) });
       results.push(result);
       if (result.status === "failed" && ["invalid-key", "auth", "rate-limited"].includes(result.code)) break;
     }
@@ -1453,13 +1763,14 @@ export class G2ConversationController {
     this.cancelClick();
     this.presentation.setStatus("stopped");
     this.holding = false;
-    await this.closeMic();
+    const micClosed = await this.closeMicForTeardown("stop");
+    this.closeTap(); // session over: no paused link to the Mac is kept
     this.resetAudioLoad(); // the next session learns its own delivery rate and starts with no flush history
     await this.audioDrained();
-    await this.releaseClient();
+    this.logTranscription("stop");
+    try { await this.releaseClient(); } finally { if (!micClosed) this.sendMic(false); } // one more try once the session is gone
     if (hadClient) this.clearLifecycle(); // a user disconnect is not an interrupted session
-    await this.archiveQueue;
-    this.syncHistoryWriteDelay(); await this.history.flush().catch(() => undefined); // failures are reported in history status
+    await this.settleHistory(); // failures are reported in history status
     if (ended) await this.finalizeSession(ended, digest);
     if (this.initialized && !this.disposed) this.presentation.setStatus("ready");
   }
@@ -1483,15 +1794,16 @@ export class G2ConversationController {
     this.unsubscribePresentation?.();
     this.unsubscribePresentation = undefined;
     this.renderer.dispose(); // Stop display traffic before asynchronous teardown.
+    // First and synchronously: the Mac stops capturing even if the rest of the teardown throws or the page goes away.
+    this.closeTap(); this.tapListeners.clear(); setDiagnosticsLine("audio tap", undefined);
     try {
       // Guard timers go first: if the close below throws, nothing of the guard may outlive the controller.
-      const wasOn = this.micOn;
-      this.micOn = false; this.clearAudioPause();
-      if (wasOn) await this.bridge.audioControl(false, this.micSource);
+      // The close is sent before the first await (pagehide has no time to wait) and waits at most 2 s for its reply.
+      const micClosed = await this.closeMicForTeardown("exit");
       await this.audioDrained();
-      await this.releaseClient("shutdown");
-      await this.archiveQueue;
-      this.syncHistoryWriteDelay(); await this.history.flush().catch(() => undefined);
+      this.logTranscription("exit");
+      try { await this.releaseClient("shutdown"); } finally { if (!micClosed) this.sendMic(false); }
+      await this.settleHistory();
       // The page may be going away: the on-phone title is saved first; the summary call may not finish.
       if (ended) await this.finalizeSession(ended, digest);
       this.historyListeners.clear();
@@ -1587,6 +1899,7 @@ export class G2ConversationController {
     if (!this.autoExplainEnabled) this.cancelInsights();
     this.config = applyModePreset({ ...this.config, liveWebFactCheck: this.webCheckEnabled, autoExplainTerms: this.autoExplainEnabled }, mode);
     this.presentation.setMode(mode);
+    this.syncCues();
     this.presentation.setInteraction(`MODE · ${modeProfile(mode).label.toUpperCase()}`);
     if (!presets.suggestions) this.presentation.setSuggestions([]);
     for (const listener of this.modeListeners) { try { listener(this.config); } catch { /* isolate UI */ } }
@@ -1671,11 +1984,33 @@ export class G2ConversationController {
    */
   public async resumeFromBackground(reason = "visible"): Promise<void> {
     if (!this.initialized || this.disposed || this.exiting) return;
+    this.resumeTapForPage(); // before the debounce: a link paused for a freeze must never stay paused
     const now = Date.now();
     if (now - this.lastResumeAt < 1500) return;
     this.lastResumeAt = now;
     recordDiagnostic("glasses-repush", reason);
-    try { await this.renderer.repush?.(); } catch (error) { console.warn("Helix glasses re-push failed", reason, error); }
+    // The microphone re-open below is this function's: the silent-microphone check must not send one of its
+    // own while the re-push is awaited, so its clock starts over now.
+    if (this.micHeardAt) this.micHeardAt = now;
+    this.micWasHidden = false;
+    // First, because it is local and needs nothing from the glasses: a socket that looks open after
+    // suspension may be dead, and the transport replaces it when no server event arrived for 10 s (optional
+    // SDK method; reconnect-on-close still applies). A glasses overlay (foreground-*) does not suspend the
+    // page, and 10 s without a server event is normal in silence, so those never replace a working socket.
+    if (!reason.startsWith("foreground-")) {
+      const transport = this.transport as (ConversationTransport & { resumeAfterSuspend?: (idleMs: number) => void }) | undefined;
+      try { transport?.resumeAfterSuspend?.(10_000); } catch { /* optional */ }
+    }
+    // The re-push normally finishes first. When its reply is late or lost (glasses asleep, link reconnecting,
+    // host queue draining) the microphone is not kept waiting for it for more than 3 s.
+    let repushTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const repush = this.renderer.repush?.();
+      if (repush) {
+        const late = new Promise<"late">(done => { repushTimer = setTimeout(() => done("late"), RESUME_REPUSH_DEADLINE_MS); });
+        if (await Promise.race([repush, late]) === "late") recordDiagnostic("glasses-repush-slow", `${reason} · no reply in ${RESUME_REPUSH_DEADLINE_MS / 1000} s · microphone not kept waiting`);
+      }
+    } catch (error) { console.warn("Helix glasses re-push failed", reason, error); } finally { clearTimeout(repushTimer); }
     const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
     if (this.audioSuspended) {
       // Paused for load while hidden: only a visible page (or the retry timer) turns the microphone back on.
@@ -1684,14 +2019,16 @@ export class G2ConversationController {
       // and waiting out a retry timer of up to 240 s after an unlock would look broken. A new overload is
       // caught again by the guard (not sooner than 4 s after this re-open).
       if (!hidden && (this.audioSuspendedHidden || !reason.startsWith("foreground-"))) await this.resumeAudioAfterLoad("visible");
+    } else if (this.micOn && this.micSource === MAC_TAP_SOURCE) {
+      // Nothing to open on the glasses. A link paused by suspendTapForPage was resumed above; one whose socket
+      // died while the page was suspended is noticed by the client itself (no frame for 7 s) and re-established.
+      this.watchTap();
     } else if (this.micOn && !this.audioFlushing && this.client?.state === "active") {
       // Android stops the mic while suspended; re-enable with the same source. Not in the middle of an overload flush.
-      try { await this.bridge.audioControl(true, this.micSource); } catch (error) { console.warn("Helix mic re-enable failed", error); }
+      if (this.micHeardAt) this.micHeardAt = Date.now(); // this is the re-open: the silent-microphone check starts over
+      const source = this.micSource;
+      try { if (source !== MAC_TAP_SOURCE) await this.bridge.audioControl(true, source); } catch (error) { console.warn("Helix mic re-enable failed", error); }
     }
-    // A socket that looks open after suspension may be dead: the transport replaces it when
-    // no server event arrived for 10 s (optional SDK method; reconnect-on-close still applies).
-    const transport = this.transport as (ConversationTransport & { resumeAfterSuspend?: (idleMs: number) => void }) | undefined;
-    try { transport?.resumeAfterSuspend?.(10_000); } catch { /* optional */ }
   }
 
   /** Main wires the "tap to resume" prompt to the existing connect path (in-memory/saved keys only). */
@@ -1768,8 +2105,9 @@ export class G2ConversationController {
     if (state === "failed") {
       this.presentation.setStatus("failed", "Direct provider connection failed");
       this.micOn = false; this.clearAudioPause(); this.resetAudioLoad();
-      this.holding = false;
-      void this.bridge.audioControl(false, this.micSource).catch(() => undefined);
+      this.holding = false; this.micIdlePaused = false;
+      if (this.micSource === MAC_TAP_SOURCE) this.closeTap(); // nothing is transcribed any more: the Mac must not keep capturing
+      else this.sendMic(false);
     }
   };
 
@@ -1785,27 +2123,222 @@ export class G2ConversationController {
   private audioDropped = 0;
   private audioBatch: Int16Array[] = [];
   private audioBatchSamples = 0;
-  private audioBatchMeta?: { source: AudioEvent["source"]; direction: AudioEvent["direction"]; speakerRole: ReturnType<typeof normalizeSpeakerRole> };
+  private audioBatchMeta?: { source: AudioEvent["source"] | typeof MAC_TAP_SOURCE; direction: AudioEvent["direction"] | undefined; speakerRole: ReturnType<typeof normalizeSpeakerRole> };
   private audioBatchTimer?: ReturnType<typeof setTimeout>;
   private audioPending = 0;
 
   // ---- v0.13.2 microphone source ----
-  /** Which microphone feeds the session: the glasses (default) or this phone. Phone is untested on hardware; Setup says so. */
-  public micSource: AudioInputSource = AudioInputSource.Glasses;
+  /**
+   * What feeds the session: the glasses microphone (default), this phone's microphone, or the Mac audio tap
+   * (v0.17, not an Even input: see mac-tap.ts). Phone and tap are untested on hardware; Setup says so.
+   */
+  public micSource: MicSource = AudioInputSource.Glasses;
   private micWrongSource = 0;
   private micRightSource = 0;
-  /** Switches the microphone, re-opening it on the new source when it was on. Serialized with pause / hold. */
-  public setMicSource(source: AudioInputSource): Promise<void> {
+  /** Switches the source, re-opening it on the new one when it was on. Serialized with pause / hold. */
+  public setMicSource(source: MicSource): Promise<void> {
     return this.control(async () => {
       if (source === this.micSource) return;
       const wasOn = this.micOn;
       if (wasOn) { await this.closeMic(); await this.audioDrained(); await this.commitIfAudioAvailable(); }
+      // Leaving the tap: close the link, not just pause it. The Mac is told at once and nothing keeps pinging it.
+      if (this.micSource === MAC_TAP_SOURCE) this.closeTap();
       this.micSource = source;
       this.resetAudioLoad(); // the other microphone has its own delivery rate
       recordDiagnostic("mic-source", source);
-      if (wasOn && this.client?.state === "active") await this.openMic();
+      this.emitTap();
+      if (!wasOn || this.client?.state !== "active") return;
+      try { await this.openMic(); }
+      catch (error) {
+        // The old source is closed and the new one did not start: say "paused", which is what is true.
+        this.presentation.setStatus("paused");
+        this.presentation.setInteraction(source === MAC_TAP_SOURCE ? "MAC AUDIO TAP DID NOT START" : "MICROPHONE DID NOT START");
+        throw error;
+      }
     });
   }
+
+  // ---- v0.17 Mac audio tap ----
+  // Call audio the glasses microphone cannot hear (the wearer has headphones on): a Mac helper captures the
+  // other party (system audio) and the wearer (Mac microphone) and serves 20 ms frames over a local
+  // WebSocket, encrypted and authenticated by a pairing code (SDK: audio-tap.ts; link lifetime: mac-tap.ts).
+  //
+  // Lifecycle, decided per mechanism the microphone has today:
+  // - The Mac captures only while an authenticated, unpaused phone is connected. So: listening -> listen();
+  //   pause / hold released / toggle -> pause() (or close, when the link is not up); disconnect, exit,
+  //   dispose, provider failure, switching away -> close(). Nothing else starts the link.
+  // - Page hidden (phone locked, in a pocket): listening continues, exactly as with the glasses microphone.
+  //   If the WebView is suspended its pings stop and the Mac ends the session by itself after 10 s; on
+  //   return the client sees the dead socket and reconnects. A real page close closes the socket.
+  // - Overload guard / token bucket: not applied. They measure the Even host's event queue, which tap
+  //   audio never passes through. A backlog is still impossible: the Mac holds at most 1 s for a slow
+  //   link, the client drops frames older than 1.5 s on arrival, and at most AUDIO_MAX_PENDING batches
+  //   (3 s) may wait here for the transcription uplink.
+  // - Even microphone events that still arrive while the tap is selected are ignored, and tap frames
+  //   that arrive while it is not are too.
+  /** Test seams, applied to the next connection. Production uses the global WebSocket and the SDK's timing. */
+  public set tapSocketFactory(factory: AudioTapSocketFactory | undefined) { this.tap.socketFactory = factory; }
+  public set tapClientOptions(options: Pick<AudioTapClientOptions, "connectTimeoutMs" | "handshakeTimeoutMs" | "pingIntervalMs" | "livenessTimeoutMs" | "reconnectBaseMs" | "reconnectMaxMs" | "maxAudioAgeMs">) { this.tap.clientOptions = options; }
+  private readonly tap = new MacTapLink({
+    onFrame: frame => this.receiveTapFrame(frame),
+    onChange: () => { this.watchTap(); this.emitTap(); },
+    onEndpoint: url => { for (const listener of this.tapEndpointListeners) { try { listener(url); } catch { /* storage is best effort */ } } },
+  });
+  private readonly tapListeners = new Set<(view: TapView & { selected: boolean; listening: boolean }) => void>();
+  private readonly tapEndpointListeners = new Set<(url: string) => void>();
+  private tapRoles = new SpeakerRoleTally();
+  private tapDropped = 0;
+  private tapLastState = "";
+  /** Since when the tap is selected, listening and not streaming. */
+  private tapDownAt = 0;
+  private tapStreamed = false;
+  private tapNoticeAt = 0;
+  private tapNoticeTimer?: ReturnType<typeof setTimeout>;
+  private tapNoticeText = "";
+  private tapCaptureWarned = "";
+
+  /** Pairing code (kept in memory here, never logged), connection mode and the endpoint that worked last. */
+  public setTapSettings(settings: TapSettings): void {
+    if (this.disposed) return;
+    this.tap.configure(settings);
+    // Listening on the tap without a usable link (the code was missing or wrong and has just been fixed): connect now.
+    if (this.micOn && this.micSource === MAC_TAP_SOURCE && !this.tap.listening && this.tap.codeOk) { try { this.tap.listen(); } catch { /* reported through the view */ } }
+    this.watchTap(); this.emitTap();
+  }
+  /** Setup → Reconnect: a fresh connection now (after a refused code, a takeover by another phone, or impatience). */
+  public retryTap(): void {
+    if (this.disposed || !this.micOn || this.micSource !== MAC_TAP_SOURCE) return;
+    try { this.tap.retry(); } catch { /* no valid code: reported through the view */ }
+    this.watchTap(); this.emitTap();
+  }
+  public tapSnapshot(): TapView & { selected: boolean; listening: boolean } {
+    const selected = this.micSource === MAC_TAP_SOURCE;
+    return { ...this.tap.view(), selected, listening: selected && this.micOn };
+  }
+  public subscribeTap(listener: (view: TapView & { selected: boolean; listening: boolean }) => void): () => void {
+    this.tapListeners.add(listener); listener(this.tapSnapshot());
+    return () => this.tapListeners.delete(listener);
+  }
+  /** Called when a Mac authenticated at a new address (persist it; pass it back through setTapSettings). */
+  public subscribeTapEndpoint(listener: (url: string) => void): () => void {
+    this.tapEndpointListeners.add(listener);
+    return () => this.tapEndpointListeners.delete(listener);
+  }
+  /**
+   * The page is being frozen or unloaded (Page Lifecycle `freeze`, `pagehide`). A frozen page cannot
+   * process audio, and its pings stop, so the Mac would only notice after its 10 s liveness timeout:
+   * tell it to stop capturing now. Listening stays "on"; resumeFromBackground() resumes the link.
+   * Not called for a merely hidden page: with the phone locked Helix keeps listening, as with the glasses microphone.
+   */
+  public suspendTapForPage(reason: string): void {
+    if (this.disposed || !this.tap.listening) return;
+    recordDiagnostic("mac-tap", `paused for ${reason}`);
+    this.tapPageSuspended = true; // before pause(): its state change must not read as an outage
+    this.tap.pause();
+    this.watchTap(); this.emitTap();
+  }
+  private tapPageSuspended = false;
+  private resumeTapForPage(): void {
+    if (!this.tapPageSuspended) return;
+    this.tapPageSuspended = false;
+    if (this.micOn && this.micSource === MAC_TAP_SOURCE && this.client?.state === "active") { try { this.tap.listen(); } catch { /* no valid code: reported through the view */ } }
+    this.watchTap(); this.emitTap();
+  }
+  private emitTap(): void {
+    if (!this.tapListeners.size) return;
+    const view = this.tapSnapshot();
+    for (const listener of this.tapListeners) { try { listener(view); } catch { /* a listener must not break the link */ } }
+  }
+  private closeTap(): void {
+    this.tap.close();
+    this.watchTap(); this.emitTap();
+  }
+
+  /**
+   * One tap frame (20 ms, 16 kHz mono, already samples). It joins the same ~100 ms batches as microphone
+   * audio. The Mac tags every 20 ms frame by which source is louder, so the tag can flip many times a
+   * second in cross-talk; flushing a batch on every flip (what microphone frames do) would hand the
+   * session one tiny piece per frame. Instead a tap batch always fills normally and carries the role
+   * that dominates its loud samples (SpeakerRoleTally: ties prefer other > unknown > self). The transport
+   * tallies those batch roles per turn again, so an utterance gets one speaker.
+   */
+  private receiveTapFrame(frame: AudioTapFrame): void {
+    if (this.micSource !== MAC_TAP_SOURCE || !this.micOn || this.disposed || this.exiting || this.client?.state !== "active") return;
+    const samples = frame.pcm;
+    if (!samples.length) return;
+    countDiagnostic("audio");
+    if (this.audioRealtimeGuard && this.audioPending >= AUDIO_MAX_PENDING) { this.tapDropped += samples.length; return; } // the uplink is 3 s behind: live audio only
+    if (this.tapDropped) {
+      const seconds = this.tapDropped / 16000; this.tapDropped = 0;
+      if (seconds >= 1) recordDiagnostic("audio-backlog", `dropped ${seconds.toFixed(0)} s of Mac audio tap audio while the transcription uplink was behind`);
+    }
+    if (this.audioBatchMeta && this.audioBatchMeta.source !== MAC_TAP_SOURCE) this.flushAudioBatch(); // microphone audio from before a switch
+    this.audioBatchMeta ??= { source: MAC_TAP_SOURCE, direction: undefined, speakerRole: frame.speakerRole };
+    this.tapRoles.add(frame.speakerRole, samples.length, normalizedRms(samples) >= TAP_LOUD_RMS);
+    this.audioBatch.push(samples); this.audioBatchSamples += samples.length;
+    if (this.audioBatchSamples >= AUDIO_BATCH_SAMPLES) this.flushAudioBatch();
+    else this.audioBatchTimer ??= setTimeout(() => this.flushAudioBatch(), 120);
+  }
+
+  /**
+   * Tells the wearer, on the glasses, when the tap is selected and Helix is listening but no audio can
+   * arrive. Rate-limited: nothing for the first TAP_NOTICE_GRACE_MS of an outage (a brief reconnect is
+   * silent), then one line, then a reminder every TAP_NOTICE_REPEAT_MS. One line when it is back. The
+   * phone gets one card (same id, updated in place) that is removed on recovery.
+   */
+  private watchTap(): void {
+    const view = this.tap.view(), active = this.micOn && this.micSource === MAC_TAP_SOURCE && !this.disposed && !this.exiting && !this.tapPageSuspended;
+    const state = `${view.state}${view.paused ? ":paused" : ""}${view.reason ? `:${view.reason}` : ""}`;
+    if (state !== this.tapLastState) { this.tapLastState = state; recordDiagnostic("mac-tap", `${state}${view.url ? ` · ${view.url}` : ""}`); }
+    if (!active) {
+      clearTimeout(this.tapNoticeTimer); this.tapNoticeTimer = undefined;
+      if (this.tapNoticeAt || this.tapCaptureWarned) { this.presentation.clearNotice(TAP_NOTICE_ID); this.presentation.clearNotice(TAP_CAPTURE_NOTICE_ID); }
+      this.tapDownAt = 0; this.tapNoticeAt = 0; this.tapStreamed = false; this.tapCaptureWarned = "";
+      return;
+    }
+    if (this.tap.streaming) {
+      clearTimeout(this.tapNoticeTimer); this.tapNoticeTimer = undefined;
+      if (this.tapNoticeAt) {
+        this.presentation.clearNotice(TAP_NOTICE_ID);
+        this.presentation.setInteraction("MAC AUDIO TAP CONNECTED");
+      }
+      this.tapDownAt = 0; this.tapNoticeAt = 0; this.tapStreamed = true;
+      // The Mac cannot capture one side at all (a missing macOS permission): once per change, glasses and phone.
+      const broken = tapCaptureBroken(view.capture) ? `${view.capture!.systemAudio}/${view.capture!.microphone}` : "";
+      if (broken !== this.tapCaptureWarned) {
+        this.tapCaptureWarned = broken;
+        if (broken) {
+          this.presentation.setInteraction(view.capture!.systemAudio === "unavailable" ? "MAC TAP: NO SYSTEM AUDIO" : "MAC TAP: NO MICROPHONE");
+          this.presentation.notice(TAP_CAPTURE_NOTICE_ID, "Mac audio tap", tapCaptureText(view.capture) ?? "The Mac cannot capture one of its audio sources.");
+        } else this.presentation.clearNotice(TAP_CAPTURE_NOTICE_ID);
+      }
+      return;
+    }
+    const now = Date.now();
+    this.tapDownAt ||= now;
+    // A refusal that will not fix itself (wrong code, another phone took over, no code) is said at once.
+    const immediate = view.state === "failed" || view.state === "off";
+    const dueAt = this.tapNoticeAt ? this.tapNoticeAt + TAP_NOTICE_REPEAT_MS : immediate ? now : this.tapDownAt + TAP_NOTICE_GRACE_MS;
+    clearTimeout(this.tapNoticeTimer);
+    const problem = this.tapProblem(view);
+    if (now < dueAt) {
+      this.tapNoticeTimer = setTimeout(() => { this.tapNoticeTimer = undefined; this.watchTap(); }, dueAt - now);
+      // Between two glasses lines the phone card still follows the reason (one update per change of text).
+      if (this.tapNoticeAt && problem !== this.tapNoticeText) { this.tapNoticeText = problem; this.presentation.notice(TAP_NOTICE_ID, "Mac audio tap", problem); }
+      return;
+    }
+    const minutes = Math.floor((now - this.tapDownAt) / 60_000);
+    this.tapNoticeAt = now; this.tapNoticeText = problem;
+    // Each line must fit the glasses status line (252 px): the reminder is a shorter text, and a different one, so it shows again.
+    this.presentation.setInteraction(minutes ? `MAC TAP STILL OFF · ${minutes} MIN` : `MAC AUDIO TAP ${this.tapStreamed ? "DISCONNECTED" : "NOT CONNECTED"}`);
+    this.presentation.notice(TAP_NOTICE_ID, "Mac audio tap", problem);
+    this.tapNoticeTimer = setTimeout(() => { this.tapNoticeTimer = undefined; this.watchTap(); }, TAP_NOTICE_REPEAT_MS);
+  }
+  private tapProblem(view: TapView): string {
+    const why = view.state === "off" ? (view.codeMessage ?? (view.codeOk ? "Not connected." : "No pairing code is set.")) : tapReasonText(view.reason ?? "unreachable", view.mode);
+    return `Helix is listening through the Mac audio tap, but no audio is arriving. ${why} Setup → Audio source shows the live state.`;
+  }
+  // ---- end Mac audio tap ----
 
   /**
    * Every microphone event enters here. While the overload guard has the microphone closed, events that
@@ -1813,7 +2346,12 @@ export class G2ConversationController {
    * allocation, no diagnostics) so the queue drains as fast as the page can take it.
    */
   private receiveAudio(audio: AudioEvent): void {
+    // Mac audio tap selected: the Even microphone is closed; anything it still delivers (a moment after a switch) is not the session's audio.
+    // A steady stream means an Even microphone is open that should not be (a close that was lost before the switch): it is closed again.
+    if (this.micSource === MAC_TAP_SOURCE) { noteMicDropped("source"); if (!this.micOpening && !this.disposed) this.noteStrayAudio(Date.now(), audio.source ?? AudioInputSource.Glasses); return; }
     if (this.audioFlushing || this.audioSuspended) { this.audioFlushSeen++; this.audioFlushLastAt = Date.now(); return; }
+    if (this.micOn) this.micHeardAt = Date.now();
+    else if (!this.holding && !this.micOpening && !this.disposed) this.noteStrayAudio(Date.now());
     const began = micHandlerBegin(audio.audioPcm?.byteLength ?? 0);
     countDiagnostic("audio");
     this.enqueueAudio(audio);
@@ -1830,7 +2368,7 @@ export class G2ConversationController {
       noteMicDropped("source");
       if (++this.micWrongSource === 150 && !this.micRightSource) {
         recordDiagnostic("mic-source-mismatch", `selected ${this.micSource}, but 150 audio events tagged ${String(audio.source)} and none tagged ${this.micSource}`);
-        this.presentation.notice("mic-source", "Microphone", `No audio from the ${this.micSource} microphone has arrived; the Even app is sending ${String(audio.source)} audio, which is ignored. Check Setup → Diagnostics → Microphone.`);
+        this.presentation.notice("mic-source", "Microphone", `No audio from the ${this.micSource} microphone has arrived; the Even app is sending ${String(audio.source)} audio, which is ignored. Check Setup → Audio source → Microphone.`);
       }
       return;
     }
@@ -2006,7 +2544,7 @@ export class G2ConversationController {
     this.audioFlushing = true; this.audioFlushAt = now; this.audioFlushLastAt = now; this.audioFlushSeen = 0; this.audioFlushResent = false;
     const generation = ++this.audioFlushGeneration;
     // The reply to this call waits behind the queue; progress is judged by audio events stopping, not by the reply.
-    void this.bridge.audioControl(false, this.micSource).catch(() => undefined);
+    this.sendMic(false);
     clearTimeout(this.audioFlushTimer);
     this.audioFlushTimer = setTimeout(() => this.pollAudioFlush(generation), AUDIO_FLUSH_POLL_MS);
   }
@@ -2031,7 +2569,7 @@ export class G2ConversationController {
       this.suspendAudioForLoad(false, "audio events kept arriving after the microphone was closed · on screen");
       return;
     }
-    if (closed >= AUDIO_FLUSH_SOFT_MS && !this.audioFlushResent) { this.audioFlushResent = true; void this.bridge.audioControl(false, this.micSource).catch(() => undefined); }
+    if (closed >= AUDIO_FLUSH_SOFT_MS && !this.audioFlushResent) { this.audioFlushResent = true; this.sendMic(false); }
     this.audioFlushTimer = setTimeout(() => this.pollAudioFlush(generation), AUDIO_FLUSH_POLL_MS);
   }
 
@@ -2044,15 +2582,16 @@ export class G2ConversationController {
     if (hidden) this.presentation.setInteraction("MIC PAUSED · PHONE BUSY · UNLOCK TO RESUME");
     else {
       this.presentation.setInteraction(`PHONE CAN'T KEEP UP · MIC PAUSED ${seconds} S`);
-      this.presentation.notice("audio-overload", "Microphone paused", `This phone is not keeping up with the microphone audio, so listening is paused for ${seconds} s and then tried again. Pause and resume to try now. If it keeps happening, switch Setup → Diagnostics → Microphone, and send the diagnostics log.`);
+      this.presentation.notice("audio-overload", "Microphone paused", `This phone is not keeping up with the microphone audio, so listening is paused for ${seconds} s and then tried again. Pause and resume to try now. If it keeps happening, switch the microphone under Setup → Audio source, and send the diagnostics log.`);
     }
-    void this.bridge.audioControl(false, this.micSource).catch(() => undefined);
+    this.sendMic(false);
     clearTimeout(this.audioRetryTimer);
     this.audioRetryTimer = setTimeout(() => { this.audioRetryMs = Math.min(retry * 2, AUDIO_RETRY_MAX_MS); void this.resumeAudioAfterLoad("retry"); }, retry);
   }
 
   /** Stops everything the guard has running (explicit pause / stop / failure / dispose). Flush history survives a pause. */
   private clearAudioPause(): void {
+    clearTimeout(this.micWatchTimer); this.micWatchTimer = undefined;
     clearTimeout(this.audioRetryTimer); this.audioRetryTimer = undefined;
     clearTimeout(this.audioFlushTimer); this.audioFlushTimer = undefined;
     this.audioFlushGeneration++;
@@ -2096,10 +2635,22 @@ export class G2ConversationController {
     // Session not active right now (reconnecting): the microphone must not stay closed with listening on,
     // so this is retried like a refusal, and at once when the session becomes active (handleClientState).
     const active = this.client.state === "active";
-    let opened = false;
-    if (active) { try { opened = await this.bridge.audioControl(true, this.micSource); } catch { /* retried below */ } }
+    let opened: boolean | "timeout" = false;
+    const attempt = ++this.micOpenSeq;
+    if (active) { try { opened = await this.micControl(true, this.micSource, MIC_OPEN_DEADLINE_MS, ok => this.lateOpenReply(attempt, ok, { reason, generation })); } catch { /* retried below */ } }
     if (generation !== this.audioFlushGeneration || !this.micOn || this.disposed) return; // paused, stopped or held meanwhile
-    if (opened) { this.audioReopenFails = 0; recordDiagnostic("audio-resume", `${reason} · microphone re-opened`); return; }
+    if (opened === "timeout") {
+      // No reply in 5 s is not a refusal: the call is queued in the host and opens the microphone when its
+      // turn comes. Audio is accepted from now on; a refusal that arrives later is handled in lateOpenReply.
+      this.audioReopenFails = 0; this.noteUnconfirmedOpen(attempt);
+      recordDiagnostic("audio-resume", `${reason} · no reply in ${MIC_OPEN_DEADLINE_MS / 1000} s · treated as open`);
+      return;
+    }
+    if (opened) { this.audioReopenFails = 0; if (this.micHeardAt) this.micHeardAt = Date.now(); recordDiagnostic("audio-resume", `${reason} · microphone re-opened`); return; }
+    this.reopenRefused(reason, active);
+  }
+
+  private reopenRefused(reason: string, active: boolean): void {
     // Stay closed and try again (5 s once, then the long-pause back-off), never in a tight loop.
     const retry = this.audioReopenFails++ ? this.audioRetryMs : AUDIO_REOPEN_RETRY_MS;
     recordDiagnostic("audio-resume", `${reason} · ${active ? "re-open refused" : "session not active"} · retry in ${Math.round(retry / 1000)} s`);
@@ -2108,10 +2659,264 @@ export class G2ConversationController {
     this.audioRetryTimer = setTimeout(() => { if (this.audioReopenFails > 1) this.audioRetryMs = Math.min(this.audioRetryMs * 2, AUDIO_RETRY_MAX_MS); void this.resumeAudioAfterLoad("retry"); }, retry);
   }
 
+  // ---- v0.15 microphone on-time: stray audio, idle auto-pause, silent microphone, glasses link ----
+  /** Idle auto-pause after this long without detected speech (0: off). */
+  public micIdlePauseMs = MIC_IDLE_PAUSE_MS;
+  private micOpening = 0;
+  private micWatchTimer?: ReturnType<typeof setTimeout>;
+  /** The transport's idle gate has the uplink closed: nothing but silence since micQuietSince. */
+  private uplinkIdle = false;
+  private micQuietSince = 0;
+  private micIdlePaused = false;
+  private micHeardAt = 0;
+  private micSilentTried = false;
+  private micOpenSeq = 0;
+  /** The open (micOpenSeq) whose reply did not come in time and has not been confirmed since; 0: none. */
+  private micUnconfirmed = 0;
+  private micUnconfirmedAt = 0;
+  private micWatchDueAt = 0;
+  private micWasHidden = false;
+  private uplinkOpenAt = 0;
+  private strayWindowAt = 0;
+  private strayCount = 0;
+  private strayLastAt = 0;
+  private strayClosedAt = 0;
+  private strayNoted = false;
+  private glassesLinked?: boolean;
+  private micRelinkAt = 0;
+
+  /**
+   * Audio events while the microphone is off (and no open is in flight): a close that was refused, lost or
+   * never answered, or a microphone a previous page left open. A short tail after a close is normal; a
+   * steady stream gets the close again, at most once per 5 s. Only the selected source is closed: the
+   * other one is not Helix's to stop.
+   */
+  private noteStrayAudio(now: number, tagged?: AudioInputSource): void {
+    if (now - this.strayLastAt > MIC_STRAY_WINDOW_MS) this.strayNoted = false; // it had stopped: a new episode
+    this.strayLastAt = now;
+    if (now - this.strayWindowAt > MIC_STRAY_WINDOW_MS) { this.strayWindowAt = now; this.strayCount = 0; }
+    if (++this.strayCount <= MIC_STRAY_EVENTS || now - this.strayClosedAt < MIC_STRAY_RESEND_MS) return;
+    this.strayClosedAt = now; this.strayWindowAt = now; this.strayCount = 0;
+    if (!this.strayNoted) { this.strayNoted = true; recordDiagnostic("mic-stray", `more than ${MIC_STRAY_EVENTS} audio events in ${MIC_STRAY_WINDOW_MS / 1000} s with the microphone off · close sent again`); }
+    // v0.17, Mac audio tap selected: the Even microphone that is delivering is the one to close (no source is "selected" on the Even side).
+    if (tagged !== undefined) { try { void this.bridge.audioControl(false, tagged).catch(() => undefined); } catch { /* best effort */ } }
+    else this.sendMic(false);
+  }
+
+  /**
+   * The gate opens on any frame a little above the noise floor (a door, a keyboard) and closes 3 s later, so
+   * a short opening is not speech and does not restart the idle clock. Sound that kept it open for
+   * MIC_IDLE_SOUND_MS does; speech restarts it through the transcript events it produces.
+   */
+  private noteUplink(state: "paused" | "resumed"): void {
+    const now = Date.now();
+    this.uplinkIdle = state === "paused";
+    if (state === "resumed") { this.uplinkOpenAt = now; return; }
+    if (this.uplinkOpenAt && now - this.uplinkOpenAt >= MIC_IDLE_SOUND_MS) this.micQuietSince = now;
+    this.uplinkOpenAt = 0;
+  }
+
+  /** An open with no reply in time is treated as open; this arms the silent-microphone check for it although nothing was heard yet. */
+  private noteUnconfirmedOpen(attempt: number): void {
+    this.micUnconfirmed = attempt; this.micUnconfirmedAt = this.micHeardAt = Date.now(); this.micSilentTried = false;
+  }
+
+  /** The host answered an open after its deadline had passed. */
+  private lateOpenReply(attempt: number, ok: boolean, guard?: { readonly reason: string; readonly generation: number }): void {
+    if (this.micUnconfirmed !== attempt) return; // closed, opened again or warned about meanwhile
+    this.micUnconfirmed = 0;
+    const heard = this.micHeardAt !== this.micUnconfirmedAt;
+    // Confirmed: as after any confirmed open, a microphone that was never heard is left alone (after the
+    // guard it was heard before, so the silent-microphone check counts from the confirmation).
+    if (ok) { if (!heard) this.micHeardAt = guard ? Date.now() : 0; return; }
+    // Refused, but audio is arriving: the microphone is open, whatever the reply says.
+    if (heard || !this.micOn || this.disposed || this.exiting) return;
+    if (guard) {
+      if (guard.generation === this.audioFlushGeneration && !this.audioGuardClosed) this.reopenRefused(guard.reason, true);
+      return;
+    }
+    const name = this.micSource === AudioInputSource.Phone ? "phone" : "glasses";
+    this.micOn = false; this.clearAudioPause(); this.holding = false; this.holdOpenedMic = false;
+    recordDiagnostic("mic-open-refused", `the ${name} microphone open was refused after the ${MIC_OPEN_DEADLINE_MS / 1000} s deadline · listening ended`);
+    this.presentation.setStatus("paused");
+    this.presentation.setInteraction("MIC DID NOT START / RESUME ON PHONE");
+    this.presentation.notice("mic-open", "Microphone", `The ${name} microphone did not start: the Even app refused it. Tap Resume to try again, and check that the glasses are connected.`);
+    this.persistLifecycle();
+  }
+
+  // ---- v0.16.1 speech recognition: settings, spelling hints, diagnostics ----
+  private keywordSessionId?: string;
+  /** Names from the People tab (saved sessions), most mentioned first; read once per session. */
+  private keywordPeople: string[] = [];
+  /** Terms the copilot explained in this session, by lower-cased term, oldest first. */
+  private readonly keywordTerms = new Map<string, string>();
+  private sttLoggedAt = 0;
+  private sttLoggedSetup = "";
+  /** A stats line is written this often while listening (and at pause, stop and exit). */
+  public transcriptionLogMs = 5 * 60_000;
+
+  /** What speech recognition is asked for right now (the transport reads it when it connects and at quiet moments). */
+  private transcriptionSettings(sessionId: string): TranscriptionSettings {
+    const config = this.config;
+    return {
+      languages: spokenLanguages(config),
+      ...(config.speechAccuracy ? { accuracy: config.speechAccuracy } : {}),
+      noiseReduction: this.noiseReduction(),
+      ...(config.speechKeywords === false ? {} : { keywords: this.transcriptionKeywords(sessionId) }),
+    };
+  }
+  /**
+   * Spelling hints: people named in this conversation, people from the People tab, then terms explained
+   * in this conversation (newest first). Names and terms only, already on the phone; never keys, never
+   * sentences. The SDK bounds the list (40 terms of at most 40 characters) and drops anything key-like.
+   */
+  /**
+   * v0.17: the Mac audio tap is not a far microphone. Its audio is the call's own (digital) signal and a
+   * microphone at the wearer's desk, so the far-field filter the glasses microphone needs is replaced by
+   * the near-field one. "Off" stays off. The setting itself is not changed: it applies again on a microphone.
+   */
+  private noiseReduction(): NonNullable<PluginConfig["speechNoiseReduction"]> {
+    const chosen = this.config.speechNoiseReduction ?? "far_field";
+    return this.micSource === MAC_TAP_SOURCE && chosen === "far_field" ? "near_field" : chosen;
+  }
+  private transcriptionKeywords(sessionId: string): string[] {
+    if (sessionId !== this.keywordSessionId) return [];
+    const live = [...this.knowledgeDraft(sessionId).people.values()].sort((a, b) => (b.mentions ?? 0) - (a.mentions ?? 0)).map(person => person.name);
+    return buildTranscriptionKeywords(live, this.keywordPeople.slice(0, 25), [...this.keywordTerms.values()].reverse().slice(0, 15));
+  }
+  private startTranscriptionLog(sessionId: string): void {
+    this.keywordSessionId = sessionId; this.keywordTerms.clear();
+    this.sttLoggedAt = Date.now(); this.sttLoggedSetup = "";
+    // One pass over the cached session list (not history.listPeople(), which copies the whole archive).
+    const people = new Map<string, { name: string; mentions: number }>();
+    try {
+      for (const saved of this.savedSessions()) for (const person of saved.people ?? []) {
+        const key = personKey(person.name);
+        if (!key) continue;
+        const item = people.get(key) ?? { name: person.name, mentions: 0 };
+        item.mentions += person.mentions ?? 1; people.set(key, item);
+      }
+    } catch { /* hints are optional */ }
+    this.keywordPeople = [...people.values()].sort((a, b) => b.mentions - a.mentions).map(person => person.name);
+    const config = this.config, languages = spokenLanguages(config);
+    recordDiagnostic("stt-start", `${config.transcriptionProvider} · languages ${languages.length ? languages.join("+") : "none (no hint)"} · accuracy ${config.speechAccuracy ?? "fast"} · noise reduction ${this.noiseReduction()} · spelling hints ${config.speechKeywords === false ? "off" : this.transcriptionKeywords(sessionId).length} · silence gate ${config.speechSilenceGate === false ? "off" : "on"} · mic ${this.micSource}`);
+  }
+  /** A rejected or changed transcription session: logged at once, with what is in effect afterwards. */
+  private noteTranscription(kind: string, detail: string): void {
+    recordDiagnostic(`stt-${kind}`, detail);
+    if (kind === "session-rejected") this.logTranscription("after rejection", true);
+  }
+  private transcriptionStats(): TranscriptionStats | undefined {
+    const transport = this.transport as (ConversationTransport & { transcriptionStats?: () => TranscriptionStats | undefined }) | undefined;
+    try { return transport?.transcriptionStats?.(); } catch { return undefined; }
+  }
+  /**
+   * Writes what speech recognition did to Setup → Diagnostics: no words, only seconds, counts, latencies and
+   * levels. `stt` (what was asked for) is written when it changed; `stt-stats` and `stt-gate` every time.
+   */
+  private logTranscription(reason: string, setupOnly = false): void {
+    const stats = this.transcriptionStats();
+    if (!stats) return;
+    const lines = describeTranscriptionStats(stats);
+    this.sttLoggedAt = Date.now();
+    if (lines.setup !== this.sttLoggedSetup) { this.sttLoggedSetup = lines.setup; recordDiagnostic("stt", lines.setup); }
+    if (setupOnly || !stats.receivedSeconds) return;
+    recordDiagnostic("stt-stats", `${reason} · ${lines.counts}`);
+    if (lines.gate) recordDiagnostic("stt-gate", lines.gate);
+  }
+  // ---- end v0.16.1 speech recognition ----
+
+  /** One slow check while the microphone is on (every 10 s): idle auto-pause and a microphone that went silent. */
+  private startMicWatch(): void {
+    clearTimeout(this.micWatchTimer);
+    this.micWatchDueAt = Date.now() + MIC_WATCH_MS;
+    this.micWatchTimer = setTimeout(() => this.micWatch(), MIC_WATCH_MS);
+  }
+
+  private micWatch(): void {
+    this.micWatchTimer = undefined;
+    if (!this.micOn || this.disposed || this.exiting) return;
+    const overdue = Date.now() - this.micWatchDueAt > MIC_WATCH_LATE_MS; // the page was suspended, or the main thread is blocked
+    this.startMicWatch();
+    const now = Date.now(), active = this.client?.state === "active";
+    if (active && this.transcriptionLogMs > 0 && now - this.sttLoggedAt >= this.transcriptionLogMs) this.logTranscription("listening");
+    // Idle: nothing was transcribed, asked or answered, the uplink gate is closed now, and it was not kept
+    // open by sound in that time (noteUplink). Transcription profiles without the gate never report idle,
+    // so they are never paused here.
+    if (this.micIdlePauseMs > 0 && this.uplinkIdle && active && !this.holding && now - this.micQuietSince >= this.micIdlePauseMs) {
+      void this.pauseForIdle().catch((error: unknown) => this.handleError(error));
+      return;
+    }
+    // Silent: audio was arriving and stopped (glasses link dropped and came back, host stopped capture). One
+    // re-open per silence. Not while hidden (resumeFromBackground owns that) or while the guard has it closed.
+    const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+    // The first check after the page was hidden or suspended only notes it: on the way back the re-open is
+    // resumeFromBackground's (it restarts this clock), and this timer can fire before that handler has run.
+    if (hidden || overdue || this.micWasHidden) { this.micWasHidden = hidden; return; }
+    if (!active || this.audioGuardClosed || this.micOpening || !this.micHeardAt) return;
+    if (now - this.micHeardAt <= MIC_SILENT_MS) { this.micSilentTried = false; return; }
+    if (this.micSilentTried) {
+      // An open that was never confirmed, opened once more, and still not one audio event: say so, once.
+      if (!this.micUnconfirmed || this.micHeardAt !== this.micUnconfirmedAt) return;
+      this.micUnconfirmed = 0;
+      recordDiagnostic("mic-silent", `no audio event ${Math.round((now - this.micHeardAt) / 1000)} s after an unconfirmed open and one more try · user told`);
+      this.presentation.notice("mic-silent", "Microphone", "No audio has arrived since the microphone was started, so it may not be on. Pause and resume to try again, and check that the glasses are connected.");
+      return;
+    }
+    this.micSilentTried = true;
+    recordDiagnostic("mic-silent", `no audio event for ${Math.round((now - this.micHeardAt) / 1000)} s while listening · microphone opened again`);
+    this.sendMic(true);
+  }
+
+  private pauseForIdle(): Promise<void> {
+    return this.control(async () => {
+      const limit = this.micIdlePauseMs;
+      if (!this.micOn || this.holding || !this.uplinkIdle || limit <= 0 || this.client?.state !== "active" || Date.now() - this.micQuietSince < limit) return;
+      await this.closeMic();
+      await this.audioDrained();
+      await this.commitIfAudioAvailable();
+      this.logTranscription("idle pause");
+      const minutes = Math.round(limit / 60_000);
+      this.micIdlePaused = true;
+      recordDiagnostic("mic-idle", `no speech for ${minutes} min · microphone paused`);
+      this.presentation.setStatus("paused");
+      this.presentation.setInteraction(MIC_IDLE_INTERACTION);
+      this.presentation.notice("mic-idle", "Microphone paused", `No speech for ${minutes} minutes, so the microphone was paused to save battery. Tap the glasses or Resume to listen again.`);
+    });
+  }
+
+  /**
+   * Glasses link report from the Even app. Away, in the case or not worn are not acted on (their
+   * reliability on hardware is unknown, and a wrong one would stop a live conversation). Only this: when
+   * the link comes back while listening on the glasses microphone, ask for the microphone again, because
+   * nothing else would after a dropped link.
+   */
+  public setGlassesLink(status: { readonly connectType?: string; readonly isWearing?: boolean; readonly isInCase?: boolean }): void {
+    if (typeof status.connectType !== "string") return;
+    const connected = status.connectType === "connected", was = this.glassesLinked;
+    this.glassesLinked = connected;
+    if (!connected || was !== false) return;
+    const now = Date.now();
+    if (this.micSource !== AudioInputSource.Glasses || !this.micOn || this.audioGuardClosed || this.disposed || this.exiting
+      || this.client?.state !== "active" || now - this.micRelinkAt < MIC_RELINK_DEBOUNCE_MS) return;
+    this.micRelinkAt = now;
+    if (this.micHeardAt) this.micHeardAt = now; // the silent-microphone check starts over
+    recordDiagnostic("mic-relink", "glasses link is back while listening · microphone opened again");
+    this.sendMic(true);
+  }
+  // ---- end v0.15 microphone on-time ----
+
   private flushAudioBatch(): void {
     clearTimeout(this.audioBatchTimer); this.audioBatchTimer = undefined;
-    const meta = this.audioBatchMeta, parts = this.audioBatch, total = this.audioBatchSamples;
+    let meta = this.audioBatchMeta;
+    const parts = this.audioBatch, total = this.audioBatchSamples;
     this.audioBatch = []; this.audioBatchSamples = 0; this.audioBatchMeta = undefined;
+    if (meta?.source === MAC_TAP_SOURCE) {
+      // One role per tap batch: the one that dominates its loud samples (see receiveTapFrame).
+      meta = { ...meta, speakerRole: this.tapRoles.dominant() ?? "unknown" };
+      this.tapRoles.reset();
+      this.lastFrameSpeaker = speakerForRole(meta.speakerRole);
+    }
     const client = this.client;
     if (!meta || !total || !client || this.disposed || client.state !== "active") return;
     let samples: Int16Array;
@@ -2122,7 +2927,7 @@ export class G2ConversationController {
       .then(async () => {
         if (this.disposed || client !== this.client || client.state !== "active") return;
         const began = performance.now();
-        await client.sendAudio(samples, { source: meta.source, direction: meta.direction, speakerRole: meta.speakerRole, capturedAt: new Date().toISOString() });
+        await client.sendAudio(samples, { source: meta.source, ...(meta.direction === undefined ? {} : { direction: meta.direction }), speakerRole: meta.speakerRole, capturedAt: new Date().toISOString() });
         noteMicSend(performance.now() - began);
       })
       .catch((error: unknown) => this.handleError(error))
@@ -2178,12 +2983,33 @@ export class G2ConversationController {
   private enqueueArchive(save: () => Promise<unknown>): void {
     this.archiveQueue = this.archiveQueue.then(() => {
       this.syncHistoryWriteDelay();
-      this.setHistoryStatus("Saving local history…");
+      // v0.15: a coalesced live write is announced when it is saved, not once more per line.
+      if (!this.history.writeDelayMs) this.setHistoryStatus("Saving local history…");
       let saved: Promise<unknown>;
       try { saved = save(); } catch (error) { saved = Promise.reject(error); }
       void saved.then(() => this.setHistoryStatus("Saved on this phone."), error => this.setHistoryStatus(errorMessage(error)));
     });
   }
+  /**
+   * v0.15: resolves with `work`, or after historyTeardownWaitMs when storage has not answered by then.
+   * The work is not cancelled: the store's queue finishes it in the background.
+   */
+  private async withinTeardown(work: Promise<unknown>): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<"late">(resolve => { timer = setTimeout(() => resolve("late"), this.historyTeardownWaitMs); });
+    try {
+      if (await Promise.race([work.then(() => undefined, () => undefined), late]) === "late") countDiagnostic("history-teardown-late", this.historyTeardownWaitMs);
+    } finally { clearTimeout(timer); }
+  }
+  /** Session end: issued archive writes and the store's pending (coalesced) write are saved, within the teardown wait. */
+  private settleHistory(): Promise<void> {
+    return this.withinTeardown(this.historySettled = (async () => {
+      await this.archiveQueue;
+      this.syncHistoryWriteDelay(); await this.history.flush().catch(() => undefined);
+    })());
+  }
+  /** The latest session-end save (never rejects); finalizeSession() runs behind it. */
+  private historySettled: Promise<void> = Promise.resolve();
   /** Live sessions coalesce history writes; imports, deletions and idle time write through. */
   private syncHistoryWriteDelay(): void {
     this.history.writeDelayMs = this.archiveSessionId && !this.bulkHistoryWrites && !this.disposed ? this.liveHistoryWriteDelayMs : 0;
@@ -2206,10 +3032,27 @@ export class G2ConversationController {
       speaker: kind === "answer" ? "Helix" : event.context.speaker.label,
       metadata: { model: event.context.endpoint.model, provider: event.context.endpoint.provider, endpoint: event.context.endpoint.url,
         promptVersion: event.context.prompt.version, latencyMs: String(event.context.latencyMs.totalMs),
+        // v0.14: an answer the provider cut short is saved as what it is.
+        ...(event.type === "answer.completed" && event.partial ? { partial: "true" } : {}),
         ...(memory?.length ? { memoryEntryIds: JSON.stringify(memory.map(item => item.entry.id)) } : {}) } };
     // v0.13: the title stays the placeholder while live (History shows a derived one); the real title is
     // written from the summary when the session ends, never from the first thing that was said.
     const updated = { ...session, updatedAt: event.occurredAt };
+    this.session = updated; this.recordedSessionId = session.id;
+    this.enqueueArchive(() => Promise.all([this.history.upsertSession(updated), this.history.upsertEntries([entry])]));
+  }
+  /**
+   * Saves a delivered live cue as a history entry of the live session (kind "cue": type, title, body, trigger,
+   * sources, grounding, model, prompt version, spoken time and latency). Same rules as every other entry:
+   * nothing while the session is being deleted, and the store's size limit applies to the save.
+   */
+  private archiveCue(cue: CopilotCue): void {
+    const session = this.session;
+    if (this.disposed || this.exiting || !session || this.archiveSessionId !== session.id || this.historyDeletions.has(session.id)) return;
+    if (!cue.id || !cue.title?.trim()) return;
+    const at = Number.isFinite(Date.parse(cue.createdAt)) ? cue.createdAt : new Date().toISOString();
+    const entry = cueHistoryEntry(session.id, cue, this.uniqueEntryTime(at));
+    const updated = { ...session, updatedAt: at };
     this.session = updated; this.recordedSessionId = session.id;
     this.enqueueArchive(() => Promise.all([this.history.upsertSession(updated), this.history.upsertEntries([entry])]));
   }
@@ -2297,6 +3140,11 @@ function errorMessage(error: unknown): string {
 
 /** Audio intake: frames are handed on in ~100 ms batches; at most 2 s may arrive at once; at most 3 s may wait. */
 const AUDIO_BATCH_SAMPLES = 1600, AUDIO_BURST_SAMPLES = 32_000, AUDIO_MAX_PENDING = 30;
+/** Mac audio tap: a frame counts as speech for the batch role above this level (the transport's own floor for a loud frame). */
+const TAP_LOUD_RMS = 0.006;
+/** Mac audio tap feedback on the glasses: quiet for the first 3 s of an outage, then one line, then one a minute. */
+export const TAP_NOTICE_GRACE_MS = 3000, TAP_NOTICE_REPEAT_MS = 60_000;
+export const TAP_NOTICE_ID = "mac-tap", TAP_CAPTURE_NOTICE_ID = "mac-tap-capture";
 /** Overload check: 2 s windows; 3 slow windows in a row while hidden pause the microphone; retry after 30 s, doubling to 4 min. */
 const AUDIO_LOAD_WINDOW_MS = 2000, AUDIO_SLOW_WINDOWS = 3, AUDIO_RETRY_MS = 30_000, AUDIO_RETRY_MAX_MS = 240_000;
 // v0.13.2 on-screen overload (measurements: "overload on screen" in the audio intake section).
@@ -2312,6 +3160,14 @@ const AUDIO_PING_SLOW_MS = 1500, AUDIO_BRIDGE_PENDING_MS = 3000, AUDIO_TIMER_LAT
 const AUDIO_PING_TIMEOUT_MS = 10_000;
 const NO_PRESSURE = { bridgePendingMs: 0, timerLateMs: 0 };
 export const AUDIO_PING_KEY = "helix.mic.ping";
+// v0.15: longest a control waits for the host's reply to a microphone call (replies queue behind audio events).
+const MIC_OPEN_DEADLINE_MS = 5000, MIC_CLOSE_DEADLINE_MS = 3000, MIC_TEARDOWN_DEADLINE_MS = 2000, RESUME_REPUSH_DEADLINE_MS = 3000;
+// Audio with the microphone off: more than this many events in the window (42 a second is normal) re-sends the close.
+const MIC_STRAY_EVENTS = 60, MIC_STRAY_WINDOW_MS = 2000, MIC_STRAY_RESEND_MS = 5000;
+// The slow microphone check, how long without an audio event counts as silent, and the least gap between two link re-opens.
+const MIC_WATCH_MS = 10_000, MIC_SILENT_MS = 10_000, MIC_RELINK_DEBOUNCE_MS = 2000;
+// A check this late was not running (suspended page); an uplink open for less than this is a noise, not a reason to keep listening.
+const MIC_WATCH_LATE_MS = 3000, MIC_IDLE_SOUND_MS = 10_000;
 /** Flush: microphone closed at least 1 s, re-opened after 0.5 s without an audio event; close repeated at 3 s; given up at 10 s. */
 const AUDIO_FLUSH_MIN_MS = 1000, AUDIO_FLUSH_QUIET_MS = 500, AUDIO_FLUSH_SOFT_MS = 3000, AUDIO_FLUSH_HARD_MS = 10_000, AUDIO_FLUSH_POLL_MS = 100;
 /** No new flush this soon after re-opening; the third confirmed flush within a minute becomes a long pause. */
