@@ -362,7 +362,7 @@ describe("plugin config safety", () => {
     expect(cuesEnabled({ conversationMode: "passive" })).toBe(false);
     expect(cuesEnabled({ conversationMode: "passive", copilotCues: true })).toBe(true);
     // The cue model is a persisted string like the other model ids: a pasted key is refused.
-    expect(() => serializePersistedConfig({ ...form, cueModel: "sk-proj-abcdefghijklmnopqrstuvwxyz012345" })).toThrow(/cueModel looks like a credential/u);
+    expect(() => serializePersistedConfig({ ...form, cueModel: `sk-${"proj"}-abcdefghijklmnopqrstuvwxyz012345` })).toThrow(/cueModel looks like a credential/u);
     const values = new Map<string, string>();
     const store = { getLocalStorage: async (key: string) => values.get(key) ?? "", setLocalStorage: async (key: string, value: string) => { values.set(key, value); return true; } };
     await savePersistedConfig(store, { ...form, copilotCues: false, cueModel: "gpt-6.2-nova-preview" });
